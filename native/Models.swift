@@ -1,0 +1,705 @@
+import AppKit
+import SwiftUI
+import Darwin
+
+enum Palette {
+    static func native(light: Int, dark: Int) -> NSColor {
+        NSColor(name: nil) { appearance in
+            NSColor(hex: appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light)
+        }
+    }
+    static let backgroundNS = native(light: 0xFCFDFC, dark: 0x111617)
+    static let sidebarNS = native(light: 0xF0F3F0, dark: 0x171D1E)
+    static let panelNS = native(light: 0xE6ECE7, dark: 0x1C2324)
+    static let textNS = native(light: 0x1C2923, dark: 0xE6ECE8)
+    static let mutedNS = native(light: 0x5B6C62, dark: 0x9EADA5)
+    static let selectionNS = native(light: 0xDDEDE1, dark: 0x25382F)
+    static let background = Color(nsColor: backgroundNS)
+    static let sidebar = Color(nsColor: sidebarNS)
+    static let panel = Color(nsColor: panelNS)
+    static let border = Color(nsColor: native(light: 0x000000, dark: 0xFFFFFF)).opacity(0.09)
+    static let shade = Color(nsColor: native(light: 0x000000, dark: 0xFFFFFF))
+    static let accent = Color(nsColor: native(light: 0x276C46, dark: 0xB8E3C2))
+    static let text = Color(nsColor: textNS)
+    static let muted = Color(nsColor: mutedNS)
+    static let highlights: [NSColor] = zip([0x805600, 0x205F9D, 0x8B3D81, 0x28673D, 0x9D4226, 0x6049A0],
+                                          [0xE7CC8B, 0xA4D1F3, 0xE0AED9, 0xA9DDB7, 0xF0B598, 0xBCB6F5])
+        .map { native(light: $0.0, dark: $0.1) }
+
+    static func level(_ value: String) -> Color {
+        switch value {
+        case "FATAL", "CRITICAL", "ALERT", "EMERGENCY", "ERROR": return Color(nsColor: native(light: 0xB52C25, dark: 0xF0A39C))
+        case "WARN", "WARNING": return Color(nsColor: native(light: 0x856000, dark: 0xE6CC90))
+        case "INFO", "NOTICE": return Color(nsColor: native(light: 0x286C49, dark: 0xACD8BF))
+        case "DEBUG", "TRACE": return Color(nsColor: native(light: 0x4E6190, dark: 0xADBDE0))
+        default: return muted
+        }
+    }
+}
+
+enum AppAppearance: String, CaseIterable, Identifiable {
+    case system, light, dark
+    var id: String { rawValue }
+    var name: String { rawValue.capitalized }
+    var colourScheme: ColorScheme? { self == .system ? nil : (self == .light ? .light : .dark) }
+}
+
+extension Color {
+    init(hex: Int) { self.init(nsColor: NSColor(hex: hex)) }
+}
+
+extension NSColor {
+    convenience init(hex: Int) {
+        self.init(srgbRed: CGFloat((hex >> 16) & 255) / 255, green: CGFloat((hex >> 8) & 255) / 255,
+                  blue: CGFloat(hex & 255) / 255, alpha: 1)
+    }
+}
+
+struct HighlightRule: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var text: String
+    var regex = false
+    var caseSensitive = false
+    var enabled = true
+    var colour = 0
+
+    var config: [String: Any] {
+        ["text": text, "regex": regex, "case_sensitive": caseSensitive, "enabled": enabled]
+    }
+}
+
+struct HistogramBin: Decodable {
+    let count: Int
+    let errors: Int
+}
+
+struct LogSummary: Decodable {
+    let path: String
+    let bytes: UInt64
+    let total: Int
+    let lines: UInt64
+    let visible: Int
+    let matches: [Int]
+    let rule_counts: [Int]
+    let levels: [Int]
+    let from: Int64?
+    let to: Int64?
+    let bins: [HistogramBin]
+    let index_ms: Int
+    let query_ms: Int
+    let reset_bookmarks: Bool
+    let format: String
+}
+
+struct TextHighlight: Decodable, Equatable {
+    let start: Int
+    let length: Int
+    let rule: Int
+}
+
+struct HighlightPreview: Decodable, Identifiable {
+    let line: UInt64
+    let start: Int
+    let text: String
+    let highlights: [TextHighlight]
+    var id: String { "\(line):\(start)" }
+}
+
+struct LogRow: Decodable, Identifiable {
+    let id: Int
+    let line: UInt64
+    let lines: UInt64
+    let timestamp: Int64?
+    let level: String
+    let message: String
+    let raw: String
+    let preview: String
+    let bytes: UInt64
+    let truncated: Bool
+    let highlights: [TextHighlight]
+    let matching_rules: [Int]
+    let match_previews: [HighlightPreview]
+    let channel: String?
+    let context_json: String?
+    let exceptions: [LogException]
+
+    var time: String { timestamp.map { Format.time.string(from: Date(milliseconds: $0)) } ?? "—" }
+}
+
+struct LogFrame: Decodable, Identifiable {
+    let number: Int
+    let file: String
+    let line: UInt64?
+    let call: String
+    let application: Bool
+    var id: Int { number }
+    var shortFile: String {
+        for directory in ["/app/", "/routes/", "/resources/", "/vendor/", "/public/"] {
+            if let range = file.range(of: directory) { return String(file[range.lowerBound...].dropFirst()) }
+        }
+        return file.isEmpty ? "{main}" : file
+    }
+}
+
+struct LogException: Decodable {
+    let class_name: String
+    let message: String
+    let location: String?
+    let frames: [LogFrame]
+    var shortName: String { class_name.components(separatedBy: "\\").last ?? class_name }
+}
+
+enum Format {
+    static let time: DateFormatter = { let value = DateFormatter(); value.dateFormat = "HH:mm:ss.SSS"; return value }()
+    static let date: DateFormatter = { let value = DateFormatter(); value.dateFormat = "d MMM yyyy, HH:mm:ss"; return value }()
+    static let shortDate: DateFormatter = { let value = DateFormatter(); value.dateFormat = "d MMM, HH:mm"; return value }()
+    static let number: NumberFormatter = { let value = NumberFormatter(); value.numberStyle = .decimal; return value }()
+    static func count(_ value: Int) -> String { number.string(from: NSNumber(value: value)) ?? "\(value)" }
+    static func bytes(_ value: UInt64) -> String { ByteCountFormatter.string(fromByteCount: Int64(clamping: value), countStyle: .file) }
+}
+
+extension Date {
+    init(milliseconds: Int64) { self.init(timeIntervalSince1970: Double(milliseconds) / 1000) }
+    var milliseconds: Int64 { Int64(timeIntervalSince1970 * 1000) }
+}
+
+struct EngineError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+func consumeString(_ pointer: UnsafeMutablePointer<CChar>?) -> Data {
+    guard let pointer else { return Data() }
+    defer { lumen_free_string(pointer) }
+    return Data(String(cString: pointer).utf8)
+}
+
+func engineError(_ pointer: UnsafeMutablePointer<CChar>?) -> EngineError {
+    let data = consumeString(pointer)
+    let value = (try? JSONSerialization.jsonObject(with: data)) as? [String: String]
+    return EngineError(message: value?["error"] ?? "The log could not be read.")
+}
+
+final class LogIndex: @unchecked Sendable {
+    let handle: UnsafeMutableRawPointer
+    init(path: String) throws {
+        var error: UnsafeMutablePointer<CChar>?
+        guard let handle = path.withCString({ lumen_open($0, &error) }) else { throw engineError(error) }
+        self.handle = handle
+    }
+    init(refreshing previous: LogIndex) throws {
+        var error: UnsafeMutablePointer<CChar>?
+        guard let handle = lumen_refresh(previous.handle, &error) else { throw engineError(error) }
+        self.handle = handle
+    }
+    deinit { lumen_free_index(handle) }
+}
+
+final class LogResults: @unchecked Sendable {
+    let handle: UnsafeMutableRawPointer
+    let summary: LogSummary
+    private var cache: [Int: LogRow] = [:]
+
+    init(index: LogIndex, config: [String: Any]) throws {
+        let data = try JSONSerialization.data(withJSONObject: config)
+        let config = String(decoding: data, as: UTF8.self)
+        var error: UnsafeMutablePointer<CChar>?
+        guard let handle = config.withCString({ lumen_query(index.handle, $0, &error) }) else { throw engineError(error) }
+        self.handle = handle
+        do {
+            summary = try JSONDecoder().decode(LogSummary.self, from: consumeString(lumen_summary(handle)))
+        } catch {
+            lumen_free_results(handle)
+            throw error
+        }
+    }
+
+    // Row cache is confined to the main thread; the immutable Rust result is shared.
+    func row(_ position: Int, detail: Bool = false) -> LogRow? {
+        if !detail, let row = cache[position] { return row }
+        let row = try? JSONDecoder().decode(LogRow.self, from: consumeString(lumen_row(handle, position, detail)))
+        if !detail, let row {
+            if cache.count > 1500 { cache.removeAll(keepingCapacity: true) }
+            cache[position] = row
+        }
+        return row
+    }
+
+    func highlights(in text: String) -> [TextHighlight] {
+        let data = text.withCString { consumeString(lumen_highlight_text(handle, $0)) }
+        return (try? JSONDecoder().decode([TextHighlight].self, from: data)) ?? []
+    }
+
+    deinit { lumen_free_results(handle) }
+}
+
+struct LogDocument: Identifiable {
+    let id = UUID()
+    let url: URL
+    var index: LogIndex
+    var results: LogResults
+    var bookmarks: Set<Int> = []
+    var name: String { url.lastPathComponent }
+}
+
+private struct LogFileStamp: Equatable {
+    let size: UInt64
+    let modified: Date
+    let identity: String
+
+    init?(_ url: URL) {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? NSNumber,
+              let modified = attributes[.modificationDate] as? Date,
+              let inode = attributes[.systemFileNumber] as? NSNumber else { return nil }
+        self.size = size.uint64Value
+        self.modified = modified
+        identity = "\(attributes[.systemNumber] as? NSNumber ?? 0):\(inode)"
+    }
+}
+
+private final class LiveLogWatcher {
+    private var sources: [DispatchSourceFileSystemObject] = []
+
+    init(url: URL, onChange: @escaping () -> Void) {
+        // Watching the directory also catches a new file created after rotation.
+        for target in [url, url.deletingLastPathComponent()] {
+            let descriptor = Darwin.open(target.path, O_EVTONLY)
+            guard descriptor >= 0 else { continue }
+            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor,
+                eventMask: [.write, .extend, .attrib, .rename, .delete, .revoke], queue: .main)
+            source.setEventHandler(handler: onChange)
+            source.setCancelHandler { Darwin.close(descriptor) }
+            source.activate()
+            sources.append(source)
+        }
+    }
+
+    deinit { sources.forEach { $0.cancel() } }
+}
+
+final class Workspace: ObservableObject {
+    @Published var folders: [LogFolder] = []
+    @Published var folderSearch = ""
+    @Published var folderBusy = false
+    @Published var expandedFolders: Set<URL> = []
+    var loadingFolderPaths: Set<String> = []
+    @Published var documents: [LogDocument] = []
+    @Published var activeID: UUID?
+    @Published var rules: [HighlightRule] = []
+    @Published var search = ""
+    @Published var searchRegex = false
+    @Published var searchCaseSensitive = false
+    @Published var onlyMatches = false
+    @Published var matchAll = false
+    @Published var selectedLevels: Set<String> = []
+    @Published var dateEnabled = false
+    @Published var from = Date()
+    @Published var to = Date()
+    @Published var bookmarksOnly = false
+    @Published var follow = true { didSet { if follow != oldValue { configureLiveUpdates() } } }
+    @Published var autoScroll = true {
+        didSet {
+            if autoScroll && follow { scrollToLatest() }
+            else if !autoScroll { scrollTarget = nil }
+        }
+    }
+    @Published private(set) var waitingForLiveFile = false
+    @Published var inspectorVisible = true
+    @Published var highlightRevealID = UUID()
+    @Published var selectedPosition: Int?
+    @Published var selectedRow: LogRow?
+    @Published var expanded: Set<Int> = []
+    @Published var busy = false
+    @Published var error: String?
+    @Published var revision = UUID()
+    @Published var scrollTarget: Int?
+    @Published var recentPaths: [String] = UserDefaults.standard.stringArray(forKey: "recentLogs") ?? []
+    @Published var searchFocused = false
+    @Published var toast: String?
+    @Published var appearance = AppAppearance(rawValue: UserDefaults.standard.string(forKey: "appearance") ?? "system") ?? .system {
+        didSet {
+            if !CommandLine.arguments.contains("--snapshot") { UserDefaults.standard.set(appearance.rawValue, forKey: "appearance") }
+            NSApp.appearance = appearance == .system ? nil : NSAppearance(named: appearance == .dark ? .darkAqua : .aqua)
+            revision = UUID()
+        }
+    }
+    @Published var fontSize = UserDefaults.standard.object(forKey: "logFontSize") as? Double ?? 13 {
+        didSet { UserDefaults.standard.set(fontSize, forKey: "logFontSize"); revision = UUID() }
+    }
+    @Published var wrapMessages = true { didSet { revision = UUID() } }
+    private let worker = DispatchQueue(label: "app.lumen.index", qos: .userInitiated)
+    private var pendingQuery: DispatchWorkItem?
+    private var generation = 0
+    private var timer: Timer?
+    private var followInFlight = false
+    private var liveSession = 0
+    private var liveWatcher: LiveLogWatcher?
+    private var watchedIdentity: String?
+    private var liveDebounce: DispatchWorkItem?
+    private var lastFileStamps: [UUID: LogFileStamp] = [:]
+    private var openingPaths: Set<String> = []
+
+    var active: LogDocument? { documents.first { $0.id == activeID } }
+    var results: LogResults? { active?.results }
+    var summary: LogSummary? { results?.summary }
+    var activePosition: Int? { documents.firstIndex { $0.id == activeID } }
+
+    init() {
+        if let data = UserDefaults.standard.data(forKey: "highlightRules"),
+           let saved = try? JSONDecoder().decode([HighlightRule].self, from: data) { rules = saved }
+        // A fallback catches missed notifications and temporary file disappearance.
+        timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.pollFile() }
+        if let timer { RunLoop.main.add(timer, forMode: .common) }
+    }
+
+    deinit { timer?.invalidate(); liveDebounce?.cancel() }
+
+    var config: [String: Any] {
+        var value: [String: Any] = ["rules": rules.map(\.config), "search": search,
+            "search_regex": searchRegex, "case_sensitive": searchCaseSensitive,
+            "only_matches": onlyMatches, "match_all": matchAll, "levels": Array(selectedLevels)]
+        if dateEnabled { value["from"] = from.milliseconds; value["to"] = to.milliseconds }
+        if bookmarksOnly { value["bookmarks"] = Array(active?.bookmarks ?? []) }
+        return value
+    }
+
+    func chooseFile() {
+        let panel = NSOpenPanel()
+        panel.title = "Open log files"
+        panel.prompt = "Open logs"
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.begin { [weak self] response in
+            if response == .OK { panel.urls.forEach { self?.open($0) } }
+        }
+    }
+
+    func open(_ url: URL) {
+        if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { openFolder(url); return }
+        if let existing = documents.first(where: { $0.url.standardizedFileURL == url.standardizedFileURL }) {
+            activate(existing.id); return
+        }
+        let path = url.standardizedFileURL.path
+        guard openingPaths.insert(path).inserted else { return }
+        busy = true
+        error = nil
+        let initialConfig: [String: Any] = ["rules": rules.map(\.config)]
+        worker.async { [weak self] in
+            do {
+                let index = try LogIndex(path: url.path)
+                let results = try LogResults(index: index, config: initialConfig)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.openingPaths.remove(path)
+                    let document = LogDocument(url: url, index: index, results: results)
+                    self.documents.append(document)
+                    self.busy = false
+                    self.activate(document.id)
+                    self.recentPaths.removeAll { $0 == url.path }
+                    self.recentPaths.insert(url.path, at: 0)
+                    self.recentPaths = Array(self.recentPaths.prefix(8))
+                    UserDefaults.standard.set(self.recentPaths, forKey: "recentLogs")
+                }
+            } catch {
+                DispatchQueue.main.async { self?.openingPaths.remove(path); self?.busy = false; self?.error = error.localizedDescription }
+            }
+        }
+    }
+
+    func activate(_ id: UUID) {
+        activeID = id
+        selectedPosition = nil; selectedRow = nil; expanded.removeAll()
+        if let minimum = summary?.from { from = Date(milliseconds: minimum) }
+        if let maximum = summary?.to { to = Date(milliseconds: maximum) }
+        revision = UUID()
+        configureLiveUpdates()
+        scheduleQuery()
+    }
+
+    func close(_ id: UUID) {
+        documents.removeAll { $0.id == id }
+        lastFileStamps.removeValue(forKey: id)
+        if activeID == id {
+            generation += 1; pendingQuery?.cancel(); busy = false
+            activeID = nil
+            selectedRow = nil; selectedPosition = nil
+            if let document = documents.last { activate(document.id) }
+            else { configureLiveUpdates() }
+        }
+    }
+
+    func scheduleQuery() {
+        generation += 1
+        let requestedGeneration = generation
+        pendingQuery?.cancel()
+        guard let document = active else { busy = false; return }
+        busy = true
+        let config = self.config
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            DispatchQueue.main.async { if self.generation == requestedGeneration { self.busy = true } }
+            do {
+                let results = try LogResults(index: document.index, config: config)
+                DispatchQueue.main.async {
+                    guard self.generation == requestedGeneration, self.activeID == document.id,
+                          let at = self.documents.firstIndex(where: { $0.id == document.id }) else { return }
+                    self.documents[at].results = results
+                    self.selectedPosition = nil; self.selectedRow = nil
+                    self.expanded.removeAll()
+                    self.revision = UUID(); self.busy = false; self.error = nil
+                    if self.follow && self.autoScroll { self.scrollToLatest() }
+                    self.pollFile()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard self.generation == requestedGeneration else { return }
+                    self.error = error.localizedDescription; self.busy = false
+                }
+            }
+        }
+        pendingQuery = work
+        worker.asyncAfter(deadline: .now() + 0.22, execute: work)
+    }
+
+    func updateRules() {
+        if let data = try? JSONEncoder().encode(rules) { UserDefaults.standard.set(data, forKey: "highlightRules") }
+        scheduleQuery()
+    }
+
+    func addRule(_ text: String = "") {
+        rules.append(HighlightRule(text: text, colour: rules.count % Palette.highlights.count))
+        updateRules()
+    }
+
+    func highlightedText(_ text: String, highlights: [TextHighlight]? = nil) -> AttributedString {
+        var attributed = AttributedString(text)
+        for highlight in highlights ?? results?.highlights(in: text) ?? [] {
+            guard rules.indices.contains(highlight.rule),
+                  let range = Range(NSRange(location: highlight.start, length: highlight.length), in: text),
+                  let start = AttributedString.Index(range.lowerBound, within: attributed),
+                  let end = AttributedString.Index(range.upperBound, within: attributed) else { continue }
+            let colour = Syntax.highlightColour(highlight, rules: rules)
+            attributed[start..<end].foregroundColor = Color(nsColor: colour)
+            attributed[start..<end].backgroundColor = Color(nsColor: colour.withAlphaComponent(0.25))
+        }
+        return attributed
+    }
+
+    func select(_ position: Int) {
+        selectedPosition = position
+        selectedRow = results?.row(position, detail: true)
+    }
+
+    func showHighlightMatches(_ position: Int) {
+        autoScroll = false
+        select(position)
+        inspectorVisible = true
+        highlightRevealID = UUID()
+    }
+
+    func toggleBookmark(_ id: Int) {
+        guard let at = activePosition else { return }
+        if documents[at].bookmarks.contains(id) { documents[at].bookmarks.remove(id) }
+        else { documents[at].bookmarks.insert(id) }
+        if bookmarksOnly { scheduleQuery() }
+        revision = UUID()
+    }
+
+    func jumpMatch(backwards: Bool = false) {
+        guard let matches = summary?.matches, !matches.isEmpty else { return }
+        let current = selectedPosition ?? (backwards ? Int.max : -1)
+        let next = backwards ? (matches.last { $0 < current } ?? matches.last!) : (matches.first { $0 > current } ?? matches.first!)
+        scrollTarget = next
+        select(next)
+    }
+
+    func resetFilters() {
+        search = ""; selectedLevels.removeAll(); dateEnabled = false
+        onlyMatches = false; bookmarksOnly = false
+        scheduleQuery()
+    }
+
+    func refresh() {
+        refresh(automatically: false)
+    }
+
+    private func refresh(automatically: Bool, stamp: LogFileStamp? = nil) {
+        guard let document = active, !followInFlight else { return }
+        followInFlight = true; busy = true
+        generation += 1
+        let requestedGeneration = generation
+        let requestedSession = liveSession
+        let requestedStamp = stamp ?? LogFileStamp(document.url)
+        let config = self.config
+        worker.async { [weak self] in
+            do {
+                let index = try LogIndex(refreshing: document.index)
+                let firstResults = try LogResults(index: index, config: config)
+                let results: LogResults
+                if firstResults.summary.reset_bookmarks, config["bookmarks"] != nil {
+                    var updatedConfig = config
+                    updatedConfig["bookmarks"] = [Int]()
+                    results = try LogResults(index: index, config: updatedConfig)
+                } else { results = firstResults }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.followInFlight = false
+                    // Pausing or switching files discards an automatic refresh
+                    // that was already running, so the paused view stays still.
+                    guard !automatically || (self.follow && self.liveSession == requestedSession) else {
+                        if self.generation == requestedGeneration { self.busy = false }
+                        self.pollFile()
+                        return
+                    }
+                    guard let at = self.documents.firstIndex(where: { $0.id == document.id }) else { self.busy = false; return }
+                    self.documents[at].index = index
+                    self.lastFileStamps[document.id] = requestedStamp
+                    if results.summary.reset_bookmarks { self.documents[at].bookmarks.removeAll() }
+                    if self.generation == requestedGeneration, self.activeID == document.id {
+                        self.documents[at].results = results
+                        if !automatically || results.summary.reset_bookmarks {
+                            self.expanded.removeAll()
+                        } else { self.expanded = self.expanded.filter { $0 < results.summary.visible } }
+                        self.revision = UUID(); self.busy = false; self.error = nil
+                        if self.follow && self.autoScroll { self.scrollToLatest() }
+                        if !results.summary.reset_bookmarks, let position = self.selectedPosition, position < results.summary.visible,
+                           results.row(position)?.id == self.selectedRow?.id { self.select(position) }
+                        else { self.selectedPosition = nil; self.selectedRow = nil }
+                        self.pollFile()
+                    } else if self.activeID == document.id { self.scheduleQuery() }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.followInFlight = false
+                    guard self.activeID == document.id,
+                          !automatically || (self.follow && self.liveSession == requestedSession) else {
+                        if self.generation == requestedGeneration { self.busy = false }
+                        self.pollFile()
+                        return
+                    }
+                    guard self.generation == requestedGeneration else { return }
+                    self.busy = false
+                    if automatically, LogFileStamp(document.url) == nil {
+                        self.waitingForLiveFile = true
+                    } else {
+                        self.error = error.localizedDescription
+                        if automatically { self.follow = false }
+                    }
+                }
+            }
+        }
+    }
+
+    func toggleLiveUpdates() { follow.toggle() }
+
+    func jumpToLive() {
+        autoScroll = true
+        if !follow { follow = true }
+        scrollToLatest()
+    }
+
+    func scrollToLatest() {
+        guard let count = summary?.visible, count > 0 else { return }
+        scrollTarget = count - 1
+    }
+
+    private func configureLiveUpdates() {
+        liveSession += 1
+        liveDebounce?.cancel()
+        liveDebounce = nil
+        liveWatcher = nil; watchedIdentity = nil
+        waitingForLiveFile = false
+        guard follow, let document = active else { scrollTarget = nil; return }
+        installLiveWatcher(document.url, identity: LogFileStamp(document.url)?.identity)
+        if autoScroll { scrollToLatest() }
+        queueLiveCheck()
+    }
+
+    private func installLiveWatcher(_ url: URL, identity: String?) {
+        watchedIdentity = identity
+        liveWatcher = LiveLogWatcher(url: url) { [weak self] in self?.queueLiveCheck() }
+    }
+
+    private func queueLiveCheck() {
+        guard follow else { return }
+        // Coalesce bursts without delaying a continuously written log forever.
+        guard liveDebounce == nil else { return }
+        let check = DispatchWorkItem { [weak self] in
+            self?.liveDebounce = nil
+            self?.pollFile()
+        }
+        liveDebounce = check
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: check)
+    }
+
+    private func pollFile() {
+        guard follow, let document = active else { return }
+        guard let stamp = LogFileStamp(document.url) else {
+            if !waitingForLiveFile { waitingForLiveFile = true }
+            return
+        }
+        if waitingForLiveFile { waitingForLiveFile = false }
+        if watchedIdentity != stamp.identity { installLiveWatcher(document.url, identity: stamp.identity) }
+        guard !busy, !followInFlight, lastFileStamps[document.id] != stamp else { return }
+        refresh(automatically: true, stamp: stamp)
+    }
+
+    func copySelected() {
+        guard let raw = selectedRow?.raw else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(raw, forType: .string)
+        showToast("Entry copied")
+    }
+
+    func showToast(_ message: String) {
+        toast = message
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.toast = nil }
+    }
+
+    func openDemo() {
+        guard let url = Bundle.main.url(forResource: "sample", withExtension: "log") else { return }
+        if rules.isEmpty {
+            rules = [HighlightRule(text: "payment", colour: 0), HighlightRule(text: "timeout|refused", regex: true, colour: 1), HighlightRule(text: "request_id", colour: 2)]
+        }
+        open(url)
+    }
+
+    func exportVisible() {
+        guard let results else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "filtered.log"
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            guard self?.documents.contains(where: { $0.url.resolvingSymlinksInPath() == url.resolvingSymlinksInPath() }) != true else {
+                self?.error = "Choose a different export file so the source log stays intact."
+                return
+            }
+            self?.busy = true
+            self?.worker.async {
+                do {
+                    // Write to a sibling temporary file, then replace the destination atomically.
+                    let temporary = url.deletingLastPathComponent().appendingPathComponent(".lumen-\(UUID().uuidString)")
+                    FileManager.default.createFile(atPath: temporary.path, contents: nil)
+                    let file = try FileHandle(forWritingTo: temporary)
+                    defer { try? file.close(); try? FileManager.default.removeItem(at: temporary) }
+                    for at in 0..<results.summary.visible {
+                        guard let row = results.row(at, detail: true), !row.truncated else {
+                            throw EngineError(message: "An entry exceeds the 2 MB detail limit. Export was cancelled to avoid losing data.")
+                        }
+                        try file.write(contentsOf: Data((row.raw + "\n").utf8))
+                    }
+                    try file.close()
+                    if FileManager.default.fileExists(atPath: url.path) {
+                        _ = try FileManager.default.replaceItemAt(url, withItemAt: temporary)
+                    } else { try FileManager.default.moveItem(at: temporary, to: url) }
+                    DispatchQueue.main.async { self?.busy = false; self?.showToast("Filtered log exported") }
+                } catch {
+                    DispatchQueue.main.async { self?.busy = false; self?.error = error.localizedDescription }
+                }
+            }
+        }
+    }
+}
