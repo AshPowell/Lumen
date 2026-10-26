@@ -233,8 +233,30 @@ final class LogResults: @unchecked Sendable {
     deinit { lumen_free_results(handle) }
 }
 
+final class TextHighlighter {
+    let rules: [HighlightRule]
+    private let handle: UnsafeMutableRawPointer?
+
+    init(rules: [HighlightRule]) {
+        self.rules = rules
+        var error: UnsafeMutablePointer<CChar>?
+        let data = (try? JSONSerialization.data(withJSONObject: ["rules": rules.map(\.config)])) ?? Data()
+        handle = String(decoding: data, as: UTF8.self).withCString { lumen_create_highlighter($0, &error) }
+        if let error { lumen_free_string(error) }
+    }
+
+    func highlights(in text: String) -> [TextHighlight] {
+        guard let handle else { return [] }
+        let data = text.withCString { consumeString(lumen_highlighter_text(handle, $0)) }
+        return (try? JSONDecoder().decode([TextHighlight].self, from: data)) ?? []
+    }
+
+    deinit { if let handle { lumen_free_highlighter(handle) } }
+}
+
 struct LogDocument: Identifiable {
     let id = UUID()
+    var contentID = UUID()
     let url: URL
     var index: LogIndex
     var results: LogResults
@@ -340,6 +362,15 @@ final class Workspace: ObservableObject {
     private var liveDebounce: DispatchWorkItem?
     private var lastFileStamps: [UUID: LogFileStamp] = [:]
     private var openingPaths: Set<String> = []
+    private var cachedTextHighlighter: TextHighlighter?
+    private(set) var entryWindows: [EntryInspection.Key: EntryInspectorWindowController] = [:]
+
+    var textHighlighter: TextHighlighter {
+        if let cachedTextHighlighter, cachedTextHighlighter.rules == rules { return cachedTextHighlighter }
+        let highlighter = TextHighlighter(rules: rules)
+        cachedTextHighlighter = highlighter
+        return highlighter
+    }
 
     var active: LogDocument? { documents.first { $0.id == activeID } }
     var results: LogResults? { active?.results }
@@ -475,7 +506,7 @@ final class Workspace: ObservableObject {
 
     func highlightedText(_ text: String, highlights: [TextHighlight]? = nil) -> AttributedString {
         var attributed = AttributedString(text)
-        for highlight in highlights ?? results?.highlights(in: text) ?? [] {
+        for highlight in highlights ?? textHighlighter.highlights(in: text) {
             guard rules.indices.contains(highlight.rule),
                   let range = Range(NSRange(location: highlight.start, length: highlight.length), in: text),
                   let start = AttributedString.Index(range.lowerBound, within: attributed),
@@ -492,18 +523,45 @@ final class Workspace: ObservableObject {
         selectedRow = results?.row(position, detail: true)
     }
 
-    func showHighlightMatches(_ position: Int) {
+    func showEntryDetails(_ position: Int) {
+        guard position >= 0, let count = summary?.visible, position < count else { return }
         autoScroll = false
         select(position)
         inspectorVisible = true
+        scrollTarget = position
+    }
+
+    func inspectorWindow(for position: Int) -> EntryInspectorWindowController? {
+        guard let document = active, position >= 0, position < document.results.summary.visible,
+              let row = document.results.row(position, detail: true) else { return nil }
+        autoScroll = false
+        select(position)
+        let key = EntryInspection.Key(documentID: document.id, contentID: document.contentID, entryID: row.id)
+        if let existing = entryWindows[key] {
+            existing.inspection.row = row
+            return existing
+        }
+        let inspection = EntryInspection(key: key, url: document.url, row: row)
+        let controller = EntryInspectorWindowController(workspace: self, inspection: inspection)
+        controller.onClose = { [weak self] in self?.entryWindows.removeValue(forKey: key) }
+        entryWindows[key] = controller
+        return controller
+    }
+
+    func openEntryWindow(_ position: Int) { inspectorWindow(for: position)?.showWindow(nil) }
+
+    func showHighlightMatches(_ position: Int) {
+        showEntryDetails(position)
         highlightRevealID = UUID()
     }
 
-    func toggleBookmark(_ id: Int) {
-        guard let at = activePosition else { return }
+    func toggleBookmark(_ id: Int, documentID: UUID? = nil, contentID: UUID? = nil) {
+        guard let targetID = documentID ?? activeID,
+              let at = documents.firstIndex(where: { $0.id == targetID }),
+              contentID == nil || documents[at].contentID == contentID else { return }
         if documents[at].bookmarks.contains(id) { documents[at].bookmarks.remove(id) }
         else { documents[at].bookmarks.insert(id) }
-        if bookmarksOnly { scheduleQuery() }
+        if bookmarksOnly && targetID == activeID { scheduleQuery() }
         revision = UUID()
     }
 
@@ -556,7 +614,10 @@ final class Workspace: ObservableObject {
                     guard let at = self.documents.firstIndex(where: { $0.id == document.id }) else { self.busy = false; return }
                     self.documents[at].index = index
                     self.lastFileStamps[document.id] = requestedStamp
-                    if results.summary.reset_bookmarks { self.documents[at].bookmarks.removeAll() }
+                    if results.summary.reset_bookmarks {
+                        self.documents[at].bookmarks.removeAll()
+                        self.documents[at].contentID = UUID()
+                    }
                     if self.generation == requestedGeneration, self.activeID == document.id {
                         self.documents[at].results = results
                         if !automatically || results.summary.reset_bookmarks {
@@ -648,9 +709,13 @@ final class Workspace: ObservableObject {
     }
 
     func copySelected() {
-        guard let raw = selectedRow?.raw else { return }
+        guard let row = selectedRow else { return }
+        copyEntry(row)
+    }
+
+    func copyEntry(_ row: LogRow) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(raw, forType: .string)
+        NSPasteboard.general.setString(row.raw, forType: .string)
         showToast("Entry copied")
     }
 

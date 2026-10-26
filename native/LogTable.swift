@@ -11,7 +11,12 @@ enum Syntax {
         (#"\"(?:[^\"\\]|\\.)*\"|'[^']*'"#, Palette.native(light: 0x3B672E, dark: 0xB0CCA9)),
         (#"\b(?:true|false|null|nil)\b"#, Palette.native(light: 0x704B9A, dark: 0xD0B6E2)),
         (#"\b\d+(?:\.\d+)?\b"#, Palette.native(light: 0x3B5E87, dark: 0xBCCEE3)),
-        (#"\b(?:[A-Za-z_][A-Za-z0-9_]*)(?=\s*[=:])"#, Palette.native(light: 0x206871, dark: 0x99CFD0))
+        (#"\b(?:[A-Za-z_][A-Za-z0-9_]*)(?=\s*[=:])"#, Palette.native(light: 0x206871, dark: 0x99CFD0)),
+        (#"\"(?:[^\"\\]|\\.)*\"(?=\s*:)"#, Palette.native(light: 0x206871, dark: 0x99CFD0)),
+        (#"(?<=<)[\p{L}_:][\p{L}\p{N}_.:-]*|(?<=</)[\p{L}_:][\p{L}\p{N}_.:-]*"#, Palette.native(light: 0x704B9A, dark: 0xD0B6E2)),
+        (#"[\p{L}_:][\p{L}\p{N}_.:-]*(?=\s*=)"#, Palette.native(light: 0x206871, dark: 0x99CFD0)),
+        (#"&(?:#[0-9]+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);"#, Palette.native(light: 0x805600, dark: 0xE7CC8B)),
+        (#"<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[|\]\]>|<\?[\s\S]*?(?:\?>|$)"#, Palette.mutedNS)
     ].compactMap { pattern, colour in (try? NSRegularExpression(pattern: pattern)).map { ($0, colour) } }
 
     static func attributed(_ text: String, highlights: [TextHighlight] = [], rules: [HighlightRule] = [], fontSize: CGFloat = 13) -> NSAttributedString {
@@ -164,6 +169,11 @@ final class NativeTable: NSTableView {
     var toggleExpanded: (() -> Void)?
     var browseOlderEntries: (() -> Void)?
     @objc func copy(_ sender: Any?) { copyEntry?() }
+    override func mouseDown(with event: NSEvent) {
+        // Hold the viewport before AppKit selects a row or resizes its details.
+        if row(at: convert(event.locationInWindow, from: nil)) >= 0 { browseOlderEntries?() }
+        super.mouseDown(with: event)
+    }
     override func keyDown(with event: NSEvent) {
         if [125, 116, 115].contains(event.keyCode) { browseOlderEntries?() }
         if event.keyCode == 49 || event.keyCode == 124 || event.keyCode == 123 { toggleExpanded?() }
@@ -184,6 +194,7 @@ struct LogTable: NSViewRepresentable {
         scroll.drawsBackground = true
         let table = NativeTable()
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("entry"))
+        column.isEditable = false
         column.width = 1200; column.minWidth = 700
         table.addTableColumn(column)
         table.headerView = nil
@@ -194,6 +205,9 @@ struct LogTable: NSViewRepresentable {
         table.allowsMultipleSelection = false
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         table.delegate = context.coordinator; table.dataSource = context.coordinator
+        table.target = context.coordinator
+        table.doubleAction = #selector(Coordinator.inspectEntry(_:))
+        table.toolTip = "Click an entry to hold your reading position while live updates continue. Double-click to inspect it in a separate, resizable window. Jump to live resumes auto-scroll."
         table.copyEntry = { workspace.copySelected() }
         table.browseOlderEntries = { if workspace.autoScroll { workspace.autoScroll = false } }
         table.toggleExpanded = {
@@ -327,7 +341,12 @@ struct LogTable: NSViewRepresentable {
         }
         func tableViewSelectionDidChange(_ notification: Notification) {
             guard !updating, let table, table.selectedRow >= 0 else { return }
+            if workspace.autoScroll { workspace.autoScroll = false }
             workspace.select(table.selectedRow)
+        }
+        @objc func inspectEntry(_ sender: NSTableView) {
+            guard sender.clickedRow >= 0, sender.clickedRow < sender.numberOfRows else { return }
+            workspace.openEntryWindow(sender.clickedRow)
         }
     }
 }
@@ -344,6 +363,7 @@ struct DetailText: NSViewRepresentable {
     var fontSize: Double = 13
     var appearanceToken = ""
     var results: LogResults? = nil
+    var highlighter: TextHighlighter? = nil
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
@@ -365,14 +385,13 @@ struct DetailText: NSViewRepresentable {
         guard let text = scroll.documentView as? NSTextView else { return }
         var content = contentOverride ?? row.raw
         var highlights = contentOverride == nil ? row.highlights : []
-        if pretty, let data = content.data(using: .utf8), let json = try? JSONSerialization.jsonObject(with: data),
-           let formatted = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys]),
-           let string = String(data: formatted, encoding: .utf8) { content = string }
-        if contentOverride != nil || pretty { highlights = results?.highlights(in: content) ?? [] }
-        let attributed = NSMutableAttributedString(attributedString: Syntax.attributed(content, highlights: highlights, rules: rules, fontSize: fontSize))
-        let paragraph = NSMutableParagraphStyle(); paragraph.lineSpacing = 5
-        attributed.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: attributed.length))
+        if pretty { content = MessageContent.read(content).formatted }
+        if let highlighter { highlights = highlighter.highlights(in: content) }
+        else if contentOverride != nil || pretty { highlights = results?.highlights(in: content) ?? [] }
         if text.string != content || context.coordinator.ruleIDs != rules || context.coordinator.fontSize != fontSize || context.coordinator.appearance != appearanceToken || context.coordinator.pretty != pretty || context.coordinator.highlightRanges != highlights {
+            let attributed = NSMutableAttributedString(attributedString: Syntax.attributed(content, highlights: highlights, rules: rules, fontSize: fontSize))
+            let paragraph = NSMutableParagraphStyle(); paragraph.lineSpacing = 5
+            attributed.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: attributed.length))
             text.textStorage?.setAttributedString(attributed)
             context.coordinator.ruleIDs = rules
             context.coordinator.fontSize = fontSize

@@ -400,17 +400,20 @@ fn compile(text: &str, is_regex: bool, case_sensitive: bool) -> Result<Regex, St
         .map_err(|error| format!("Invalid search expression: {error}"))
 }
 
-fn run_query(index: Arc<Index>, query: Query) -> Result<Results, String> {
-    let started = Instant::now();
-    let rules = query
-        .rules
+fn compile_rules(rules: &[Rule]) -> Result<Vec<(usize, Regex)>, String> {
+    rules
         .iter()
         .enumerate()
         .filter(|(_, rule)| rule.enabled && !rule.text.is_empty())
         .map(|(at, rule)| {
             compile(&rule.text, rule.regex, rule.case_sensitive).map(|regex| (at, regex))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect()
+}
+
+fn run_query(index: Arc<Index>, query: Query) -> Result<Results, String> {
+    let started = Instant::now();
+    let rules = compile_rules(&query.rules)?;
     let search = if query.search.is_empty() {
         None
     } else {
@@ -588,8 +591,12 @@ struct Highlight {
 }
 
 fn text_highlights(results: &Results, text: &str) -> Vec<Highlight> {
+    highlights_with_rules(&results.rules, text)
+}
+
+fn highlights_with_rules(rules: &[(usize, Regex)], text: &str) -> Vec<Highlight> {
     let mut highlights = Vec::new();
-    for (rule, pattern) in &results.rules {
+    for (rule, pattern) in rules {
         let mut previous_end = 0;
         let mut utf16_offset = 0;
         for found in pattern.find_iter(text).take(1000) {
@@ -978,6 +985,53 @@ pub unsafe extern "C" fn lumen_summary(handle: *const c_void) -> *mut c_char {
         return owned_json(json!({"error":"Missing results"}));
     }
     owned_json(summary(unsafe { &*handle.cast::<Results>() }))
+}
+
+/// # Safety
+/// `config` must be a valid NUL-terminated JSON query. Non-null `error` must be
+/// writable. Free the returned handle with lumen_free_highlighter.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_create_highlighter(
+    config: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut c_void {
+    let result = unsafe { input(config) }
+        .and_then(|text| serde_json::from_str::<Query>(text).map_err(|error| error.to_string()))
+        .and_then(|query| compile_rules(&query.rules));
+    match result {
+        Ok(rules) => Box::into_raw(Box::new(rules)).cast(),
+        Err(message) => {
+            unsafe { fail(error, message) };
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `handle` must remain a live highlighter and `text` a valid NUL-terminated
+/// string until this call returns. Free the returned string with lumen_free_string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_highlighter_text(
+    handle: *const c_void,
+    text: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() {
+        return owned_json(json!([]));
+    }
+    let rules = unsafe { &*handle.cast::<Vec<(usize, Regex)>>() };
+    let highlights = unsafe { input(text) }
+        .map(|text| highlights_with_rules(rules, text))
+        .unwrap_or_default();
+    owned_json(json!(highlights))
+}
+
+/// # Safety
+/// Pass a live highlighter handle at most once, after all calls using it return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_free_highlighter(handle: *mut c_void) {
+    if !handle.is_null() {
+        drop(unsafe { Box::from_raw(handle.cast::<Vec<(usize, Regex)>>()) });
+    }
 }
 
 /// # Safety

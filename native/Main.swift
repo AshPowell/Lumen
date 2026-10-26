@@ -72,6 +72,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         file.addItem(.separator())
         add("Close Log", key: "w", to: file) { [weak self] in
             guard let self else { return }
+            if let window = NSApp.keyWindow, window.windowController is EntryInspectorWindowController {
+                window.performClose(nil)
+                return
+            }
             if let id = self.workspace.activeID { self.workspace.close(id) }
             else { self.mainWindow?.performClose(nil) }
         }
@@ -93,9 +97,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("Previous Match", key: "g", modifiers: [.command, .shift], to: find) { [workspace] in workspace.jumpMatch(backwards: true) }
         find.addItem(.separator())
         add("Add Highlight", key: "h", modifiers: [.command, .shift], to: find) { [workspace] in workspace.addRule() }
-        add("Copy Entry", key: "c", modifiers: [.command, .shift], to: find, action: workspace.copySelected)
+        add("Copy Entry", key: "c", modifiers: [.command, .shift], to: find) { [workspace] in
+            if let inspector = NSApp.keyWindow?.windowController as? EntryInspectorWindowController { inspector.copyEntry() }
+            else { workspace.copySelected() }
+        }
         add("Toggle Bookmark", key: "b", to: find) { [workspace] in
-            if let row = workspace.selectedRow { workspace.toggleBookmark(row.id) }
+            if let inspector = NSApp.keyWindow?.windowController as? EntryInspectorWindowController { inspector.toggleBookmark() }
+            else if let row = workspace.selectedRow { workspace.toggleBookmark(row.id) }
         }
         let view = submenu("View", in: bar)
         add("Reload Log", key: "r", to: view, action: workspace.refresh)
@@ -103,17 +111,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("Auto-scroll to Latest", key: "a", modifiers: [.command, .shift], to: view) { [workspace] in workspace.autoScroll.toggle() }
         add("Jump to Live", key: "j", modifiers: [.command, .shift], to: view, action: workspace.jumpToLive)
         add("Show Inspector", key: "i", modifiers: [.command, .option], to: view) { [workspace] in workspace.inspectorVisible.toggle() }
+        add("Open Entry in Window", key: "\r", modifiers: [.command, .option], to: view) { [workspace] in
+            if let position = workspace.selectedPosition { workspace.openEntryWindow(position) }
+        }
         add("Collapse All Entries", to: view) { [workspace] in workspace.expanded.removeAll() }
         add("Wrap Entry Messages", to: view) { [workspace] in workspace.wrapMessages.toggle() }
         view.addItem(.separator())
         add("Larger Text", key: "+", to: view) { [workspace] in workspace.fontSize = min(19, workspace.fontSize + 1) }
         add("Smaller Text", key: "-", to: view) { [workspace] in workspace.fontSize = max(11, workspace.fontSize - 1) }
-        add("Enter Full Screen", key: "f", modifiers: [.command, .control], to: view) { [weak self] in self?.mainWindow?.toggleFullScreen(nil) }
+        add("Enter Full Screen", key: "f", modifiers: [.command, .control], to: view) { NSApp.keyWindow?.toggleFullScreen(nil) }
         let appearance = submenu("Appearance", in: view)
         for mode in AppAppearance.allCases { add(mode.name, to: appearance) { [workspace] in workspace.appearance = mode } }
         let windows = submenu("Window", in: bar)
-        add("Minimise", key: "m", to: windows) { [weak self] in self?.mainWindow?.miniaturize(nil) }
-        add("Zoom", to: windows) { [weak self] in self?.mainWindow?.zoom(nil) }
+        add("Minimise", key: "m", to: windows) { NSApp.keyWindow?.miniaturize(nil) }
+        add("Zoom", to: windows) { NSApp.keyWindow?.zoom(nil) }
         NSApp.windowsMenu = windows
     }
 
@@ -151,6 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         for item in menu.items {
             switch item.title {
+            case "Close Log", "Close Window": item.title = NSApp.keyWindow?.windowController is EntryInspectorWindowController ? "Close Window" : "Close Log"
             case "Pause Live Updates", "Resume Live Updates": item.title = workspace.follow ? "Pause Live Updates" : "Resume Live Updates"
             case "Auto-scroll to Latest": item.state = workspace.autoScroll ? .on : .off
             case "Show Inspector": item.state = workspace.inspectorVisible ? .on : .off

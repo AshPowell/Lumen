@@ -251,144 +251,239 @@ struct RuleEditor: View {
     }
 }
 
+private struct EntrySplit: NSViewControllerRepresentable {
+    @ObservedObject var workspace: Workspace
+    let allocatedSize: CGSize
+
+    func makeNSViewController(context: Context) -> EntrySplitController {
+        EntrySplitController(workspace: workspace, allocatedSize: allocatedSize)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsViewController: EntrySplitController, context: Context) -> CGSize? { allocatedSize }
+
+    func updateNSViewController(_ controller: EntrySplitController, context: Context) {
+        controller.setAllocatedSize(allocatedSize)
+        let visible = workspace.inspectorVisible
+        DispatchQueue.main.async { [weak controller] in
+            if workspace.inspectorVisible == visible { controller?.setDetailsVisible(visible) }
+        }
+    }
+}
+
+private final class EntrySplitController: NSSplitViewController {
+    private let workspace: Workspace
+    private var detailsItem: NSSplitViewItem!
+    private var positioned = false
+    private var allocatedSize: CGSize
+    private var widthConstraint: NSLayoutConstraint?
+    private var heightConstraint: NSLayoutConstraint?
+
+    init(workspace: Workspace, allocatedSize: CGSize) {
+        self.workspace = workspace
+        self.allocatedSize = allocatedSize
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        splitView.isVertical = false
+        splitView.dividerStyle = .thin
+        let logs = NSHostingController(rootView: LogEntryList(workspace: workspace))
+        let details = NSHostingController(rootView: Inspector(workspace: workspace))
+        // The split view owns the pane sizes. Entry content must not move its divider.
+        logs.sizingOptions = []
+        details.sizingOptions = []
+        let logsItem = NSSplitViewItem(viewController: logs)
+        logsItem.minimumThickness = 160
+        logsItem.holdingPriority = .defaultLow
+        detailsItem = NSSplitViewItem(viewController: details)
+        detailsItem.minimumThickness = 210
+        detailsItem.maximumThickness = 650
+        detailsItem.holdingPriority = NSLayoutConstraint.Priority(rawValue: logsItem.holdingPriority.rawValue + 1)
+        detailsItem.collapseBehavior = .preferResizingSiblingsWithFixedSplitView
+        addSplitViewItem(logsItem)
+        addSplitViewItem(detailsItem)
+        // Keep pane resizing inside the region assigned by SwiftUI. The default
+        // split-view edges must outrank the details holding size, allowing native
+        // divider tracking to resize the panes without moving the header.
+        widthConstraint = view.widthAnchor.constraint(equalToConstant: allocatedSize.width)
+        heightConstraint = view.heightAnchor.constraint(equalToConstant: allocatedSize.height)
+        setAllocatedSize(allocatedSize)
+        setDetailsVisible(workspace.inspectorVisible)
+    }
+
+    func setAllocatedSize(_ size: CGSize) {
+        allocatedSize = size
+        guard size.width > 0, size.height > 0 else { return }
+        if widthConstraint?.constant != size.width { widthConstraint?.constant = size.width }
+        if heightConstraint?.constant != size.height { heightConstraint?.constant = size.height }
+        widthConstraint?.isActive = true
+        heightConstraint?.isActive = true
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        if !positioned, !detailsItem.isCollapsed, splitView.bounds.height > 370 {
+            positioned = true
+            splitView.setPosition(max(160, splitView.bounds.height - 310 - splitView.dividerThickness), ofDividerAt: 0)
+        }
+    }
+
+    func setDetailsVisible(_ visible: Bool) {
+        loadViewIfNeeded()
+        if detailsItem.isCollapsed == visible { detailsItem.isCollapsed = !visible }
+    }
+}
+
+private struct LogEntryList: View {
+    @ObservedObject var workspace: Workspace
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Text("LINE").frame(width: 58, alignment: .trailing)
+                Spacer().frame(width: 46)
+                Text("TIME").frame(width: 112, alignment: .leading)
+                Text("LEVEL").frame(width: 72, alignment: .leading)
+                Text("MESSAGE").frame(maxWidth: .infinity, alignment: .leading)
+                Button { workspace.expanded.removeAll() } label: { Image(systemName: "rectangle.compress.vertical") }
+                    .buttonStyle(.plain).help("Collapse every expanded stack-trace preview in the list. The entry-details pane stays open.").padding(.trailing, 16)
+            }.font(.system(size: 8, weight: .medium, design: .monospaced)).tracking(0.8)
+                .foregroundStyle(Palette.muted).frame(height: 32).background(Palette.shade.opacity(0.018))
+            ZStack {
+                LogTable(workspace: workspace)
+                if workspace.summary?.visible == 0 {
+                    VStack(spacing: 12) {
+                        Image(systemName: "line.3.horizontal.decrease.circle").font(.system(size: 30)).foregroundStyle(Palette.muted)
+                        Text("No matching entries").font(.system(size: 15, weight: .medium))
+                        Text("Try another search or widen your filters.").font(.system(size: 11)).foregroundStyle(Palette.muted)
+                        Button("Clear filters") { workspace.resetFilters() }.buttonStyle(LumenButtonStyle())
+                    }
+                }
+            }
+            HStack {
+                Text("\(Format.count(workspace.summary?.visible ?? 0)) of \(Format.count(workspace.summary?.total ?? 0)) entries")
+                if workspace.autoScroll {
+                    IconButton(symbol: "arrow.down.to.line", help: "Auto-scroll is on. Clicking an entry or scrolling up holds your reading position while live updates continue. You can also turn it off here (⇧⌘A).", active: true, label: "Auto-scroll") { workspace.autoScroll = false }
+                } else {
+                    Button(action: workspace.jumpToLive) { Label("Jump to live", systemImage: "arrow.down.to.line") }
+                        .buttonStyle(LumenButtonStyle(prominent: true))
+                        .help("Return to the newest entry matching your filters and resume auto-scroll. Live updates are resumed if paused (⇧⌘J).")
+                    Text(workspace.follow ? "Live updates continue" : "Live updates paused").font(.system(size: 10))
+                }
+                Spacer()
+                Text("\(Format.count(workspace.summary?.matches.count ?? 0)) matches")
+                IconButton(symbol: "chevron.up", help: "Select the previous entry matching your main search or highlight terms (⇧⌘G). Wraps to the last match at the start.") { workspace.jumpMatch(backwards: true) }
+                IconButton(symbol: "chevron.down", help: "Select the next entry matching your main search or highlight terms (⌘G). Wraps to the first match at the end.") { workspace.jumpMatch() }
+            }.font(.system(size: 10)).foregroundStyle(Palette.muted).padding(.leading, 18).padding(.trailing, 7)
+                .frame(height: 35).background(Palette.shade.opacity(0.018))
+        }.frame(maxWidth: .infinity).frame(minHeight: 160, maxHeight: .infinity)
+    }
+}
+
 struct LogWorkspace: View {
     @ObservedObject var workspace: Workspace
     @FocusState private var searchFocused: Bool
     @ViewState private var datePopover = false
     var body: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        Text(workspace.active?.name ?? "").font(.system(size: 19, weight: .semibold)).tracking(-0.5)
-                        Text(workspace.summary?.format ?? "UTF-8").font(.system(size: 10, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Palette.muted).padding(.horizontal, 5).padding(.vertical, 3)
-                            .overlay(RoundedRectangle(cornerRadius: 3).stroke(Palette.border))
-                        HStack(spacing: 4) {
-                            Circle().fill(workspace.follow ? (workspace.waitingForLiveFile ? Palette.level("WARN") : Palette.accent) : Palette.muted)
-                                .frame(width: 5, height: 5)
-                            Text(workspace.follow ? (workspace.waitingForLiveFile ? "Waiting for file" : "Live") : "Paused")
-                                .font(.system(size: 10, weight: .medium))
-                        }.foregroundStyle(Palette.muted)
-                            .help(workspace.follow ? "Live updates are on. New entries use your current search, filters and highlight colours. After rotation, Lumen waits for a new file at the same path." : "Live updates are paused. Resume to catch up with entries written while you were reading.")
+            VStack(spacing: 0) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Text(workspace.active?.name ?? "").font(.system(size: 19, weight: .semibold)).tracking(-0.5)
+                            Text(workspace.summary?.format ?? "UTF-8").font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(Palette.muted).padding(.horizontal, 5).padding(.vertical, 3)
+                                .overlay(RoundedRectangle(cornerRadius: 3).stroke(Palette.border))
+                            HStack(spacing: 4) {
+                                Circle().fill(workspace.follow ? (workspace.waitingForLiveFile ? Palette.level("WARN") : Palette.accent) : Palette.muted)
+                                    .frame(width: 5, height: 5)
+                                Text(workspace.follow ? (workspace.waitingForLiveFile ? "Waiting for file" : "Live") : "Paused")
+                                    .font(.system(size: 10, weight: .medium))
+                            }.foregroundStyle(Palette.muted)
+                                .help(workspace.follow ? "Live updates are on. New entries use your current search, filters and highlight colours. After rotation, Lumen waits for a new file at the same path." : "Live updates are paused. Resume to catch up with entries written while you were reading.")
+                        }
+                        Text(workspace.active?.url.deletingLastPathComponent().path ?? "")
+                            .font(.system(size: 10)).foregroundStyle(Palette.muted).lineLimit(1).truncationMode(.head).textSelection(.enabled)
                     }
-                    Text(workspace.active?.url.deletingLastPathComponent().path ?? "")
-                        .font(.system(size: 10)).foregroundStyle(Palette.muted).lineLimit(1).truncationMode(.head).textSelection(.enabled)
-                }
-                Spacer()
-                IconButton(symbol: "textformat.size.smaller", help: "Make text in the log and entry details smaller. Current size: \(Int(workspace.fontSize)) points; minimum 11.") { workspace.fontSize = max(11, workspace.fontSize - 1) }
-                IconButton(symbol: "textformat.size.larger", help: "Make text in the log and entry details larger. Current size: \(Int(workspace.fontSize)) points; maximum 19.") { workspace.fontSize = min(19, workspace.fontSize + 1) }
-                IconButton(symbol: "text.word.spacing", help: workspace.wrapMessages ? "Messages wrap onto multiple lines. Click to switch to compact, single-line rows." : "Wrap long messages onto multiple lines so more of each error is visible.", active: workspace.wrapMessages, label: "Wrap") { workspace.wrapMessages.toggle() }
-                Button(action: workspace.toggleLiveUpdates) {
-                    Label(workspace.follow ? "Pause" : "Resume", systemImage: workspace.follow ? "pause.fill" : "play.fill")
-                }.buttonStyle(LumenButtonStyle()).help(workspace.follow ? "Pause automatic updates and scrolling so you can inspect the log. The file continues recording normally (⇧⌘L)." : "Resume live updates and catch up with everything written while paused. Auto-scroll moves to the latest visible entry when enabled (⇧⌘L).")
-                IconButton(symbol: "arrow.clockwise", help: "Reload the active file from disk and update its entries and filters (⌘R).", action: workspace.refresh)
-                IconButton(symbol: "square.and.arrow.up", help: "Save the entries visible under the current filters to a new log file (⇧⌘E).", label: "Export", action: workspace.exportVisible)
-                Rectangle().fill(Palette.border).frame(width: 1, height: 22)
-                IconButton(symbol: "rectangle.bottomthird.inset.filled", help: workspace.inspectorVisible ? "Hide the entry-details pane below the log (⌥⌘I)." : "Show the entry-details pane for the selected message, stack trace, context and raw text (⌥⌘I).", active: workspace.inspectorVisible, label: "Details") { workspace.inspectorVisible.toggle() }
-            }.padding(.horizontal, 25).padding(.top, 24).padding(.bottom, 23)
-
-            HStack(spacing: 10) {
-                HStack(spacing: 9) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(Palette.muted)
-                    TextField("Search to filter entries…", text: $workspace.search).textFieldStyle(.plain)
-                        .font(.system(size: 12)).focused($searchFocused)
-                        .onChange(of: workspace.search) { workspace.scheduleQuery() }
-                        .onSubmit { workspace.jumpMatch() }
-                        .help("Filter entries by their text, including stack traces (⌘F). Add independent coloured terms in the Highlights sidebar; clearing this search keeps those highlights.")
-                    if !workspace.search.isEmpty {
-                        Button { workspace.search = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 11)) }
-                            .buttonStyle(.plain).foregroundStyle(Palette.muted).help("Clear the main search filter. Your sidebar highlight terms are kept.")
-                    }
-                    searchToggle(".*", active: workspace.searchRegex) { workspace.searchRegex.toggle(); workspace.scheduleQuery() }
-                    searchToggle("Aa", active: workspace.searchCaseSensitive) { workspace.searchCaseSensitive.toggle(); workspace.scheduleQuery() }
-                    Text("⌘F").font(.system(size: 10)).foregroundStyle(Palette.muted)
-                }.padding(.horizontal, 12).frame(height: 36).background(Palette.panel)
-                    .clipShape(RoundedRectangle(cornerRadius: 7)).overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Palette.border))
-                Button { datePopover.toggle() } label: {
-                    Label(workspace.dateEnabled ? "Date range" : "All time", systemImage: "calendar")
-                }.buttonStyle(LumenButtonStyle()).help("Choose a start and end date/time in your Mac’s timezone. Entries without a recognised timestamp are excluded while the date filter is on.")
-                    .popover(isPresented: $datePopover) { DateFilter(workspace: workspace).padding(22).frame(width: 360) }
-                IconButton(symbol: "bookmark", help: workspace.bookmarksOnly ? "Showing bookmarked entries only. Click to include all entries again." : "Show only entries you have bookmarked. Use the bookmark icon on a row or ⌘B to save an entry.", active: workspace.bookmarksOnly) {
-                    workspace.bookmarksOnly.toggle(); workspace.scheduleQuery()
-                }
-            }.padding(.horizontal, 25).padding(.bottom, 17)
-            .onChange(of: workspace.searchFocused) { _, focused in if focused { searchFocused = true; workspace.searchFocused = false } }
-
-            HStack(spacing: 7) {
-                Text("LEVEL").font(.system(size: 8, weight: .semibold)).tracking(1).foregroundStyle(Palette.muted).padding(.trailing, 5)
-                levelChip("All", index: nil)
-                ForEach(Array(["TRACE", "DEBUG", "INFO", "NOTICE", "WARN", "ERROR", "FATAL"].enumerated()), id: \.offset) { index, level in
-                    levelChip(level, index: index)
-                }
-                Spacer(minLength: 0)
-                if !workspace.selectedLevels.isEmpty || workspace.dateEnabled || workspace.bookmarksOnly {
-                    Button("Reset") { workspace.resetFilters() }.font(.system(size: 10)).buttonStyle(.plain).foregroundStyle(Palette.muted)
-                }
-            }.padding(.horizontal, 25).padding(.bottom, 19)
-
-            if let summary = workspace.summary, summary.from != nil {
-                Timeline(summary: summary) { bin in
-                    guard let min = summary.from, let max = summary.to else { return }
-                    let width = Double(max - min) / 64
-                    workspace.from = Date(milliseconds: min + Int64(Double(bin) * width))
-                    workspace.to = Date(milliseconds: min + Int64(Double(bin + 1) * width))
-                    workspace.dateEnabled = true; workspace.scheduleQuery()
-                }.padding(.horizontal, 25).padding(.bottom, 17)
-            }
-            if let error = workspace.error {
-                HStack {
-                    Image(systemName: "exclamationmark.circle").foregroundStyle(Palette.level("ERROR"))
-                    Text(error).font(.system(size: 11)).lineLimit(3).textSelection(.enabled)
                     Spacer()
-                    IconButton(symbol: "xmark", help: "Dismiss error") { workspace.error = nil }
-                }.padding(.horizontal, 18).padding(.vertical, 8).background(Palette.level("ERROR").opacity(0.06))
-            }
-            Rectangle().fill(Palette.border).frame(height: 1)
-            VSplitView {
-                VStack(spacing: 0) {
-                    HStack(spacing: 0) {
-                        Text("LINE").frame(width: 58, alignment: .trailing)
-                        Spacer().frame(width: 46)
-                        Text("TIME").frame(width: 112, alignment: .leading)
-                        Text("LEVEL").frame(width: 72, alignment: .leading)
-                        Text("MESSAGE").frame(maxWidth: .infinity, alignment: .leading)
-                        Button { workspace.expanded.removeAll() } label: { Image(systemName: "rectangle.compress.vertical") }
-                            .buttonStyle(.plain).help("Collapse every expanded stack-trace preview in the list. The entry-details pane stays open.").padding(.trailing, 16)
-                    }.font(.system(size: 8, weight: .medium, design: .monospaced)).tracking(0.8)
-                        .foregroundStyle(Palette.muted).frame(height: 32).background(Palette.shade.opacity(0.018))
-                    ZStack {
-                        LogTable(workspace: workspace)
-                        if workspace.summary?.visible == 0 {
-                            VStack(spacing: 12) {
-                                Image(systemName: "line.3.horizontal.decrease.circle").font(.system(size: 30)).foregroundStyle(Palette.muted)
-                                Text("No matching entries").font(.system(size: 15, weight: .medium))
-                                Text("Try another search or widen your filters.").font(.system(size: 11)).foregroundStyle(Palette.muted)
-                                Button("Clear filters") { workspace.resetFilters() }.buttonStyle(LumenButtonStyle())
-                            }
+                    IconButton(symbol: "textformat.size.smaller", help: "Make text in the log and entry details smaller. Current size: \(Int(workspace.fontSize)) points; minimum 11.") { workspace.fontSize = max(11, workspace.fontSize - 1) }
+                    IconButton(symbol: "textformat.size.larger", help: "Make text in the log and entry details larger. Current size: \(Int(workspace.fontSize)) points; maximum 19.") { workspace.fontSize = min(19, workspace.fontSize + 1) }
+                    IconButton(symbol: "text.word.spacing", help: workspace.wrapMessages ? "Messages wrap onto multiple lines. Click to switch to compact, single-line rows." : "Wrap long messages onto multiple lines so more of each error is visible.", active: workspace.wrapMessages, label: "Wrap") { workspace.wrapMessages.toggle() }
+                    Button(action: workspace.toggleLiveUpdates) {
+                        Label(workspace.follow ? "Pause" : "Resume", systemImage: workspace.follow ? "pause.fill" : "play.fill")
+                    }.buttonStyle(LumenButtonStyle()).help(workspace.follow ? "Pause automatic updates and scrolling so you can inspect the log. The file continues recording normally (⇧⌘L)." : "Resume live updates and catch up with everything written while paused. Auto-scroll moves to the latest visible entry when enabled (⇧⌘L).")
+                    IconButton(symbol: "arrow.clockwise", help: "Reload the active file from disk and update its entries and filters (⌘R).", action: workspace.refresh)
+                    IconButton(symbol: "square.and.arrow.up", help: "Save the entries visible under the current filters to a new log file (⇧⌘E).", label: "Export", action: workspace.exportVisible)
+                    Rectangle().fill(Palette.border).frame(width: 1, height: 22)
+                    IconButton(symbol: "rectangle.bottomthird.inset.filled", help: workspace.inspectorVisible ? "Hide the entry-details pane below the log (⌥⌘I). Double-click an entry to inspect it in a separate window." : "Show the entry-details pane for the selected message, stack trace, context and raw text (⌥⌘I). Double-click an entry to open a larger, separate window.", active: workspace.inspectorVisible, label: "Details") { workspace.inspectorVisible.toggle() }
+                }.padding(.horizontal, 25).padding(.top, 24).padding(.bottom, 23)
+
+                HStack(spacing: 10) {
+                    HStack(spacing: 9) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(Palette.muted)
+                        TextField("Search to filter entries…", text: $workspace.search).textFieldStyle(.plain)
+                            .font(.system(size: 12)).focused($searchFocused)
+                            .onChange(of: workspace.search) { workspace.scheduleQuery() }
+                            .onSubmit { workspace.jumpMatch() }
+                            .help("Filter entries by their text, including stack traces (⌘F). Add independent coloured terms in the Highlights sidebar; clearing this search keeps those highlights.")
+                        if !workspace.search.isEmpty {
+                            Button { workspace.search = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 11)) }
+                                .buttonStyle(.plain).foregroundStyle(Palette.muted).help("Clear the main search filter. Your sidebar highlight terms are kept.")
                         }
+                        searchToggle(".*", active: workspace.searchRegex) { workspace.searchRegex.toggle(); workspace.scheduleQuery() }
+                        searchToggle("Aa", active: workspace.searchCaseSensitive) { workspace.searchCaseSensitive.toggle(); workspace.scheduleQuery() }
+                        Text("⌘F").font(.system(size: 10)).foregroundStyle(Palette.muted)
+                    }.padding(.horizontal, 12).frame(height: 36).background(Palette.panel)
+                        .clipShape(RoundedRectangle(cornerRadius: 7)).overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Palette.border))
+                    Button { datePopover.toggle() } label: {
+                        Label(workspace.dateEnabled ? "Date range" : "All time", systemImage: "calendar")
+                    }.buttonStyle(LumenButtonStyle()).help("Choose a start and end date/time in your Mac’s timezone. Entries without a recognised timestamp are excluded while the date filter is on.")
+                        .popover(isPresented: $datePopover) { DateFilter(workspace: workspace).padding(22).frame(width: 360) }
+                    IconButton(symbol: "bookmark", help: workspace.bookmarksOnly ? "Showing bookmarked entries only. Click to include all entries again." : "Show only entries you have bookmarked. Use the bookmark icon on a row or ⌘B to save an entry.", active: workspace.bookmarksOnly) {
+                        workspace.bookmarksOnly.toggle(); workspace.scheduleQuery()
                     }
-                    HStack {
-                        Text("\(Format.count(workspace.summary?.visible ?? 0)) of \(Format.count(workspace.summary?.total ?? 0)) entries")
-                        if workspace.autoScroll {
-                            IconButton(symbol: "arrow.down.to.line", help: "Auto-scroll is on. Scrolling up stops it while live updates continue. You can also turn it off here (⇧⌘A).", active: true, label: "Auto-scroll") { workspace.autoScroll = false }
-                        } else {
-                            Button(action: workspace.jumpToLive) { Label("Jump to live", systemImage: "arrow.down.to.line") }
-                                .buttonStyle(LumenButtonStyle(prominent: true))
-                                .help("Return to the newest entry matching your filters and resume auto-scroll. Live updates are resumed if paused (⇧⌘J).")
-                            Text(workspace.follow ? "Live updates continue" : "Live updates paused").font(.system(size: 10))
-                        }
-                        Spacer()
-                        Text("\(Format.count(workspace.summary?.matches.count ?? 0)) matches")
-                        IconButton(symbol: "chevron.up", help: "Select the previous entry matching your main search or highlight terms (⇧⌘G). Wraps to the last match at the start.") { workspace.jumpMatch(backwards: true) }
-                        IconButton(symbol: "chevron.down", help: "Select the next entry matching your main search or highlight terms (⌘G). Wraps to the first match at the end.") { workspace.jumpMatch() }
-                    }.font(.system(size: 10)).foregroundStyle(Palette.muted).padding(.leading, 18).padding(.trailing, 7)
-                        .frame(height: 35).background(Palette.shade.opacity(0.018))
-                }.frame(maxWidth: .infinity).frame(minHeight: 160)
-                if workspace.inspectorVisible {
-                    Inspector(workspace: workspace).frame(minHeight: 210, idealHeight: 310, maxHeight: 650)
+                }.padding(.horizontal, 25).padding(.bottom, 17)
+                .onChange(of: workspace.searchFocused) { _, focused in if focused { searchFocused = true; workspace.searchFocused = false } }
+
+                HStack(spacing: 7) {
+                    Text("LEVEL").font(.system(size: 8, weight: .semibold)).tracking(1).foregroundStyle(Palette.muted).padding(.trailing, 5)
+                    levelChip("All", index: nil)
+                    ForEach(Array(["TRACE", "DEBUG", "INFO", "NOTICE", "WARN", "ERROR", "FATAL"].enumerated()), id: \.offset) { index, level in
+                        levelChip(level, index: index)
+                    }
+                    Spacer(minLength: 0)
+                    if !workspace.selectedLevels.isEmpty || workspace.dateEnabled || workspace.bookmarksOnly {
+                        Button("Reset") { workspace.resetFilters() }.font(.system(size: 10)).buttonStyle(.plain).foregroundStyle(Palette.muted)
+                    }
+                }.padding(.horizontal, 25).padding(.bottom, 19)
+
+                if let summary = workspace.summary, summary.from != nil {
+                    Timeline(summary: summary) { bin in
+                        guard let min = summary.from, let max = summary.to else { return }
+                        let width = Double(max - min) / 64
+                        workspace.from = Date(milliseconds: min + Int64(Double(bin) * width))
+                        workspace.to = Date(milliseconds: min + Int64(Double(bin + 1) * width))
+                        workspace.dateEnabled = true; workspace.scheduleQuery()
+                    }.padding(.horizontal, 25).padding(.bottom, 17)
                 }
+                if let error = workspace.error {
+                    HStack {
+                        Image(systemName: "exclamationmark.circle").foregroundStyle(Palette.level("ERROR"))
+                        Text(error).font(.system(size: 11)).lineLimit(3).textSelection(.enabled)
+                        Spacer()
+                        IconButton(symbol: "xmark", help: "Dismiss error") { workspace.error = nil }
+                    }.padding(.horizontal, 18).padding(.vertical, 8).background(Palette.level("ERROR").opacity(0.06))
+                }
+                Rectangle().fill(Palette.border).frame(height: 1)
+            }.fixedSize(horizontal: false, vertical: true)
+            GeometryReader { geometry in
+                EntrySplit(workspace: workspace, allocatedSize: geometry.size)
+                    .frame(width: geometry.size.width, height: geometry.size.height)
             }
+                .frame(minHeight: workspace.inspectorVisible ? 371 : 160, maxHeight: .infinity)
+                .clipped()
         }
     }
 

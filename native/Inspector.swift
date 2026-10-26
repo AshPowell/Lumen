@@ -1,6 +1,95 @@
+import AppKit
 import SwiftUI
 
 private typealias InspectorState<Value> = SwiftUI.State<Value>
+
+final class EntryInspection: ObservableObject {
+    struct Key: Hashable {
+        let documentID: UUID
+        let contentID: UUID
+        let entryID: Int
+    }
+
+    let key: Key
+    let url: URL
+    @Published var row: LogRow
+
+    init(key: Key, url: URL, row: LogRow) {
+        self.key = key
+        self.url = url
+        self.row = row
+    }
+}
+
+final class EntryInspectorWindowController: NSWindowController, NSWindowDelegate {
+    let inspection: EntryInspection
+    private let workspace: Workspace
+    var onClose: (() -> Void)?
+
+    init(workspace: Workspace, inspection: EntryInspection) {
+        self.workspace = workspace
+        self.inspection = inspection
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 780),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window.title = "\(inspection.url.lastPathComponent) · Line \(inspection.row.line)"
+        window.representedURL = inspection.url
+        window.contentMinSize = NSSize(width: 800, height: 500)
+        window.isReleasedWhenClosed = false
+        window.collectionBehavior = [.fullScreenPrimary]
+        window.backgroundColor = Palette.sidebarNS
+        window.contentView = NSHostingView(rootView: EntryInspectorWindow(workspace: workspace, inspection: inspection))
+        super.init(window: window)
+        window.delegate = self
+        window.center()
+        windowFrameAutosaveName = "EntryInspector"
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func copyEntry() { workspace.copyEntry(inspection.row) }
+    func toggleBookmark() {
+        workspace.toggleBookmark(inspection.row.id, documentID: inspection.key.documentID, contentID: inspection.key.contentID)
+    }
+    func windowWillClose(_ notification: Notification) {
+        onClose?()
+        onClose = nil
+    }
+}
+
+private struct EntryInspectorWindow: View {
+    @ObservedObject var workspace: Workspace
+    @ObservedObject var inspection: EntryInspection
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Image(systemName: "doc.text").foregroundStyle(Palette.accent)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(inspection.url.lastPathComponent).font(.system(size: 13, weight: .semibold))
+                    Text(inspection.url.deletingLastPathComponent().path).font(.system(size: 10)).foregroundStyle(Palette.muted)
+                        .lineLimit(1).truncationMode(.head).textSelection(.enabled)
+                }
+                Spacer()
+                IconButton(symbol: "textformat.size.smaller", help: "Make log and inspector text smaller. Current size: \(Int(workspace.fontSize)) points.") { workspace.fontSize = max(11, workspace.fontSize - 1) }
+                IconButton(symbol: "textformat.size.larger", help: "Make log and inspector text larger. Current size: \(Int(workspace.fontSize)) points.") { workspace.fontSize = min(19, workspace.fontSize + 1) }
+            }.padding(.horizontal, 20).padding(.vertical, 14)
+            EntryDetail(workspace: workspace, row: inspection.row, inspection: inspection)
+            HStack {
+                Text("This entry stays open while you browse the log.")
+                Spacer()
+                Text("⌘W to close")
+            }.font(.system(size: 10)).foregroundStyle(Palette.muted).padding(.horizontal, 20).padding(.vertical, 10)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Palette.sidebar).foregroundStyle(Palette.text)
+            .preferredColorScheme(workspace.appearance.colourScheme)
+            .overlay(alignment: .bottom) {
+                if let toast = workspace.toast {
+                    Text(toast).font(.system(size: 12)).padding(12).background(Palette.panel)
+                        .clipShape(Capsule()).padding(.bottom, 35).shadow(radius: 8)
+                }
+            }
+    }
+}
 
 struct Inspector: View {
     @ObservedObject var workspace: Workspace
@@ -23,12 +112,26 @@ struct Inspector: View {
 private struct EntryDetail: View {
     @ObservedObject var workspace: Workspace
     let row: LogRow
+    var inspection: EntryInspection? = nil
     @InspectorState private var tab = "Overview"
     @InspectorState private var chain = 0
     @InspectorState private var applicationOnly = true
-    @InspectorState private var pretty = false
+    @InspectorState private var pretty = true
+    @InspectorState private var messageOnly = true
+
+    private var entryContent: MessageContent { MessageContent.read(row.raw) }
+
+    private var content: MessageContent {
+        if messageOnly, let message = entryContent.decodedMessage { return MessageContent.read(message) }
+        return entryContent
+    }
 
     private var exception: LogException? { row.exceptions.indices.contains(chain) ? row.exceptions[chain] : nil }
+    private var sourceDocument: LogDocument? {
+        guard let inspection else { return workspace.active }
+        return workspace.documents.first { $0.id == inspection.key.documentID && $0.contentID == inspection.key.contentID }
+    }
+    private var bookmarked: Bool { sourceDocument?.bookmarks.contains(row.id) == true }
     private var applicationFrames: [LogFrame] { exception?.frames.filter(\.application) ?? [] }
     private var shownFrames: [LogFrame] {
         applicationOnly && !applicationFrames.isEmpty ? applicationFrames : exception?.frames ?? []
@@ -43,30 +146,56 @@ private struct EntryDetail: View {
                 Text("Lines \(row.line)–\(row.line + row.lines - 1)").font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.muted)
                 if let channel = row.channel { Text(channel).font(.system(size: 11)).foregroundStyle(Palette.muted) }
                 Spacer(minLength: 0)
+                if inspection == nil, let position = workspace.selectedPosition {
+                    IconButton(symbol: "arrow.up.left.and.arrow.down.right", help: "Open this entry in a separate, resizable inspector window. Double-clicking a log entry does the same (⌥⌘↩).", label: "Open in window") { workspace.openEntryWindow(position) }
+                }
+                IconButton(symbol: bookmarked ? "bookmark.fill" : "bookmark", help: sourceDocument == nil ? "The source log has been closed or replaced. This entry remains available to read and copy." : bookmarked ? "Remove this entry from bookmarks (⌘B)." : "Bookmark this entry for later (⌘B).") {
+                    workspace.toggleBookmark(row.id, documentID: inspection?.key.documentID, contentID: inspection?.key.contentID)
+                }.disabled(sourceDocument == nil)
+                IconButton(symbol: "doc.on.doc", help: "Copy this entry’s original log text, including its context and stack trace (⇧⌘C).") { workspace.copyEntry(row) }
+            }.padding(.horizontal, 20).frame(height: 47)
+            HStack {
                 Picker("Entry view", selection: $tab) {
                     Text("Overview").tag("Overview")
+                    Text("Message").tag("Message")
                     Text("Stack trace").tag("Stack trace")
                     Text("Context").tag("Context")
                     Text("Raw").tag("Raw")
-                }.pickerStyle(.segmented).labelsHidden().frame(width: 335)
-                    .help("Overview shows the readable error and application frames. Stack trace shows frames and linked exceptions. Context shows structured data. Raw shows the original log text.")
-                IconButton(symbol: workspace.active?.bookmarks.contains(row.id) == true ? "bookmark.fill" : "bookmark", help: workspace.active?.bookmarks.contains(row.id) == true ? "Remove the selected entry from bookmarks (⌘B)." : "Bookmark the selected entry for later. Use the bookmark filter to find it again (⌘B).") { workspace.toggleBookmark(row.id) }
-                IconButton(symbol: "doc.on.doc", help: "Copy the selected entry’s original log text, including its context and stack trace (⇧⌘C).", action: workspace.copySelected)
-            }.padding(.horizontal, 20).frame(height: 47)
+                }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 470)
+                    .help("Message automatically formats JSON and XML among ordinary text. Overview shows the error and matching excerpts. Stack trace shows linked exceptions. Context shows structured data. Raw always shows the original text.")
+                Spacer(minLength: 0)
+            }.padding(.horizontal, 20).padding(.bottom, 10)
             Rectangle().fill(Palette.border).frame(height: 1)
             switch tab {
             case "Stack trace": stackTrace
+            case "Message":
+                VStack(spacing: 0) {
+                    HStack {
+                        Text(content.payloads.isEmpty ? "Message text" : "\(content.languages) detected · \(content.payloads.count) \(content.payloads.count == 1 ? "block" : "blocks")")
+                            .font(.system(size: 11)).foregroundStyle(Palette.muted)
+                        if entryContent.decodedMessage != nil {
+                            Picker("Content", selection: $messageOnly) {
+                                Text("Message field").tag(true)
+                                Text("Whole entry").tag(false)
+                            }.pickerStyle(.segmented).labelsHidden().frame(width: 190)
+                                .help("Read the decoded message field from a JSON log, or format the complete JSON record including its metadata.")
+                        }
+                        Spacer()
+                        Toggle("Format JSON / XML", isOn: $pretty).toggleStyle(.checkbox).font(.system(size: 11))
+                            .help("Indent recognised JSON and XML blocks, keeping the surrounding text. Turn off to see the message with its original spacing. Copy Entry and Raw always use the original log text.")
+                    }.padding(.horizontal, 20).padding(.top, 11)
+                    DetailText(row: row, rules: workspace.rules, pretty: pretty, contentOverride: content.source, fontSize: workspace.fontSize, appearanceToken: workspace.appearance.rawValue, results: workspace.results, highlighter: workspace.textHighlighter)
+                }
             case "Context":
-                DetailText(row: row, rules: workspace.rules, pretty: false, contentOverride: row.context_json ?? "No structured context was found in this entry.", fontSize: workspace.fontSize, appearanceToken: workspace.appearance.rawValue, results: workspace.results)
+                DetailText(row: row, rules: workspace.rules, pretty: false, contentOverride: row.context_json ?? "No structured context was found in this entry.", fontSize: workspace.fontSize, appearanceToken: workspace.appearance.rawValue, results: workspace.results, highlighter: workspace.textHighlighter)
             case "Raw":
                 VStack(spacing: 0) {
                     HStack {
                         Text("Original log entry · \(Format.bytes(row.bytes))").font(.system(size: 11)).foregroundStyle(Palette.muted)
                         Spacer()
-                        Toggle("Format JSON", isOn: $pretty).toggleStyle(.checkbox).font(.system(size: 11))
-                            .help("Indent a complete JSON entry for easier reading. Copy Entry still copies the original text.")
+                        Text("Original text").font(.system(size: 10)).foregroundStyle(Palette.muted)
                     }.padding(.horizontal, 20).padding(.top, 11)
-                    DetailText(row: row, rules: workspace.rules, pretty: pretty, fontSize: workspace.fontSize, appearanceToken: workspace.appearance.rawValue, results: workspace.results)
+                    DetailText(row: row, rules: workspace.rules, pretty: false, fontSize: workspace.fontSize, appearanceToken: workspace.appearance.rawValue, results: workspace.results, highlighter: workspace.textHighlighter)
                 }
             default: overview
             }
@@ -85,7 +214,7 @@ private struct EntryDetail: View {
                     ForEach(row.match_previews) { preview in
                         VStack(alignment: .leading, spacing: 5) {
                             Text("Line \(preview.line)").font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.muted)
-                            Text(workspace.highlightedText(preview.text, highlights: preview.highlights))
+                            Text(workspace.highlightedText(preview.text))
                                 .font(.system(size: workspace.fontSize, design: .monospaced)).lineSpacing(4).textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }.padding(10).background(Palette.panel.opacity(0.6)).clipShape(RoundedRectangle(cornerRadius: 5))
@@ -96,6 +225,31 @@ private struct EntryDetail: View {
                 }
                 Text(workspace.highlightedText(row.message)).font(.system(size: workspace.fontSize + 2, weight: .medium)).lineSpacing(5)
                     .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                if !content.payloads.isEmpty {
+                    HStack {
+                        Label("\(content.languages) detected", systemImage: "chevron.left.forwardslash.chevron.right")
+                            .font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.muted)
+                        Spacer()
+                        Button("View formatted message") { pretty = true; tab = "Message" }
+                            .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Palette.accent)
+                            .help("Read all JSON and XML blocks with their surrounding message text and your highlight colours.")
+                    }
+                    ForEach(row.exceptions.isEmpty ? Array(content.payloads.prefix(2)) : []) { payload in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(payload.kind.rawValue).font(.system(size: 9, weight: .semibold)).tracking(1).foregroundStyle(Palette.muted)
+                            Text(syntaxText(payload.preview)).font(.system(size: workspace.fontSize - 1, design: .monospaced))
+                                .lineSpacing(3).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                            if payload.preview != payload.formatted {
+                                Button("Read complete block") { pretty = true; tab = "Message" }
+                                    .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Palette.accent)
+                            }
+                        }.padding(12).background(Palette.panel.opacity(0.6)).clipShape(RoundedRectangle(cornerRadius: 5))
+                    }
+                    if content.payloads.count > 2 {
+                        Button("Show all \(content.payloads.count) blocks") { pretty = true; tab = "Message" }
+                            .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Palette.accent)
+                    }
+                }
                 if let first = row.exceptions.first {
                     Text(workspace.highlightedText(first.class_name)).font(.system(size: workspace.fontSize - 1, design: .monospaced))
                         .foregroundStyle(Palette.level(row.level)).textSelection(.enabled)
@@ -131,6 +285,10 @@ private struct EntryDetail: View {
                 }
             }.padding(21)
         }
+    }
+
+    private func syntaxText(_ text: String) -> AttributedString {
+        AttributedString(Syntax.attributed(text, highlights: workspace.textHighlighter.highlights(in: text), rules: workspace.rules, fontSize: workspace.fontSize - 1))
     }
 
     private var stackTrace: some View {

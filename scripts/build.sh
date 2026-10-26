@@ -12,7 +12,7 @@ xcrun swiftc -swift-version 5 -O \
     -module-cache-path "$BUILD_DIR/module-cache" \
     -target "$(uname -m)-apple-macosx26.0" \
     -import-objc-header native/Engine.h \
-    native/Models.swift native/FolderBrowser.swift native/LogTable.swift native/Inspector.swift native/Views.swift native/Main.swift \
+    native/Models.swift native/FolderBrowser.swift native/MessageContent.swift native/LogTable.swift native/Inspector.swift native/Views.swift native/Main.swift \
     engine/target/release/liblumen_engine.a \
     -framework SwiftUI -framework AppKit -framework UniformTypeIdentifiers \
     -o "$APP_DIR/Contents/MacOS/Lumen"
