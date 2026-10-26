@@ -322,8 +322,8 @@ struct LogTable: NSViewRepresentable {
             let cell = tableView.makeView(withIdentifier: identifier, owner: nil) as? LogCell ?? LogCell()
             cell.identifier = identifier
             var preview = row.preview.replacingOccurrences(of: "\\\\", with: "\\")
-            if workspace.expanded.contains(position), let detail = workspace.results?.row(position, detail: true), let exception = detail.exceptions.first {
-                let application = exception.frames.filter(\.application)
+            if workspace.expanded.contains(position), let detail = workspace.results?.row(position, detail: true), let exception = detail.preferredException {
+                let application = exception.hasProjectFrames ? exception.frames.filter(\.application) : []
                 preview = (application.isEmpty ? Array(exception.frames.prefix(4)) : Array(application.prefix(4))).map { frame in
                     "#\(frame.number) \(frame.shortFile)\(frame.line.map { ":\($0)" } ?? "")\n   \(frame.call)"
                 }.joined(separator: "\n")

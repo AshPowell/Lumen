@@ -124,6 +124,15 @@ struct LogRow: Decodable, Identifiable {
     let exceptions: [LogException]
 
     var time: String { timestamp.map { Format.time.string(from: Date(milliseconds: $0)) } ?? "—" }
+    var preferredExceptionIndex: Int {
+        exceptions.firstIndex { $0.hasProjectFrames }
+            ?? exceptions.firstIndex { $0.frames.contains { !$0.file.isEmpty } }
+            ?? 0
+    }
+    var preferredException: LogException? {
+        let index = preferredExceptionIndex
+        return exceptions.indices.contains(index) ? exceptions[index] : nil
+    }
 }
 
 struct LogFrame: Decodable, Identifiable {
@@ -147,6 +156,7 @@ struct LogException: Decodable {
     let location: String?
     let frames: [LogFrame]
     var shortName: String { class_name.components(separatedBy: "\\").last ?? class_name }
+    var hasProjectFrames: Bool { frames.contains { $0.application && $0.file != "Command line code" } }
 }
 
 enum Format {

@@ -119,6 +119,15 @@ private struct EntryDetail: View {
     @InspectorState private var pretty = true
     @InspectorState private var messageOnly = true
 
+    init(workspace: Workspace, row: LogRow, inspection: EntryInspection? = nil) {
+        self.workspace = workspace
+        self.row = row
+        self.inspection = inspection
+        let initial = row.preferredExceptionIndex
+        _chain = InspectorState(initialValue: initial)
+        _applicationOnly = InspectorState(initialValue: row.exceptions.indices.contains(initial) && row.exceptions[initial].hasProjectFrames)
+    }
+
     private var entryContent: MessageContent { MessageContent.read(row.raw) }
 
     private var content: MessageContent {
@@ -250,7 +259,7 @@ private struct EntryDetail: View {
                             .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Palette.accent)
                     }
                 }
-                if let first = row.exceptions.first {
+                if let first = row.preferredException {
                     Text(workspace.highlightedText(first.class_name)).font(.system(size: workspace.fontSize - 1, design: .monospaced))
                         .foregroundStyle(Palette.level(row.level)).textSelection(.enabled)
                     if let location = first.location {
@@ -265,11 +274,11 @@ private struct EntryDetail: View {
                                 .font(.system(size: 12, weight: .medium))
                         }.buttonStyle(.plain).foregroundStyle(Palette.accent)
                     }
-                    let appFrames = first.frames.filter(\.application)
+                    let appFrames = first.hasProjectFrames ? first.frames.filter(\.application) : []
                     HStack {
                         Text(appFrames.isEmpty ? "STACK TRACE" : "APPLICATION FRAMES").font(.system(size: 9, weight: .semibold)).tracking(1)
                         Spacer()
-                        Button("Show all \(first.frames.count) frames") { chain = 0; tab = "Stack trace" }
+                        Button("Show all \(first.frames.count) frames") { chain = row.preferredExceptionIndex; applicationOnly = false; tab = "Stack trace" }
                             .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Palette.accent)
                     }.foregroundStyle(Palette.muted).padding(.top, 5)
                     ForEach(Array((appFrames.isEmpty ? first.frames : appFrames).prefix(4))) { frame in
@@ -297,10 +306,10 @@ private struct EntryDetail: View {
                 if row.exceptions.count > 1 {
                     Picker("Exception", selection: $chain) {
                         ForEach(row.exceptions.indices, id: \.self) { index in
-                            Text("\(index == 0 ? "Exception" : "Previous \(index)"): \(row.exceptions[index].shortName)").tag(index)
+                            Text("\(index == 0 ? "Logged error" : "Caused by \(index)"): \(row.exceptions[index].shortName)").tag(index)
                         }
                     }.frame(maxWidth: 430)
-                        .help("Choose the current exception or an earlier exception that caused it. The frames below belong to the selected exception.")
+                        .help("Choose the logged error or one of its causes. Each exception has its own stack frames. Lumen initially shows the first useful trace with source locations.")
                 } else {
                         Text(workspace.highlightedText(exception?.class_name ?? "No structured stack trace found")).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
                 }

@@ -742,70 +742,142 @@ fn decode_monolog_context(text: &str) -> Option<Value> {
     serde_json::from_str(&escaped_json).ok()
 }
 
-fn exception_sections(text: &str) -> Vec<ExceptionInfo> {
+fn stack_frames(text: &str) -> Vec<StackFrame> {
     static FRAME: OnceLock<Regex> = OnceLock::new();
+    static FRAME_START: OnceLock<Regex> = OnceLock::new();
     let frame_pattern = FRAME.get_or_init(|| {
         Regex::new(r"^#(?<number>\d+) (?<file>.+?)\((?<line>\d+)\): (?<call>.*)$")
             .expect("valid stack frame")
     });
-    text.split("[previous exception]")
-        .map(|section| {
-            let section = section.trim();
-            let headline = section.lines().next().unwrap_or(section);
-            let headline = headline.strip_prefix("[object] (").unwrap_or(headline);
-            let (class_name, message) =
-                if let Some((class_name, rest)) = headline.split_once("(code:") {
-                    (
-                        class_name.trim().to_string(),
-                        rest.split_once("): ")
-                            .map_or(rest, |(_, text)| text)
-                            .trim_end_matches(')')
-                            .to_string(),
-                    )
-                } else {
-                    ("Exception".to_string(), headline.to_string())
-                };
-            let (message, location) = message
-                .rsplit_once(" at ")
-                .map_or((message.clone(), None), |(message, location)| {
-                    (message.to_string(), Some(location.to_string()))
-                });
-            let frames = section
-                .lines()
-                .filter(|line| line.starts_with('#'))
-                .map(|line| {
-                    if let Some(capture) = frame_pattern.captures(line) {
-                        let file = capture["file"].to_string();
-                        StackFrame {
-                            number: capture["number"].parse().unwrap_or(0),
-                            application: !file.contains("/vendor/") && !file.contains("/Herd.app/"),
-                            file,
-                            line: capture["line"].parse().ok(),
-                            call: capture["call"].to_string(),
-                        }
-                    } else {
-                        let (number, call) = line
-                            .trim_start_matches('#')
-                            .split_once(' ')
-                            .unwrap_or(("0", line));
-                        StackFrame {
-                            number: number.parse().unwrap_or(0),
-                            file: String::new(),
-                            line: None,
-                            call: call.to_string(),
-                            application: false,
-                        }
-                    }
+    let start_pattern = FRAME_START
+        .get_or_init(|| Regex::new(r"^#(?<number>\d+) (?<call>.*)$").expect("valid frame prefix"));
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            let start = start_pattern.captures(line)?;
+            if let Some(capture) = frame_pattern.captures(line) {
+                let file = capture["file"].to_string();
+                Some(StackFrame {
+                    number: capture["number"].parse().unwrap_or(0),
+                    application: !file.contains("/vendor/") && !file.contains("/Herd.app/"),
+                    file,
+                    line: capture["line"].parse().ok(),
+                    call: capture["call"].to_string(),
                 })
-                .collect();
-            ExceptionInfo {
-                class_name,
-                message,
-                location,
-                frames,
+            } else {
+                Some(StackFrame {
+                    number: start["number"].parse().unwrap_or(0),
+                    file: String::new(),
+                    line: None,
+                    call: start["call"].to_string(),
+                    application: false,
+                })
             }
         })
         .collect()
+}
+
+fn exception_location(message: &str, separator: &str) -> (String, Option<String>) {
+    if let Some((message, location)) = message.rsplit_once(separator)
+        && location
+            .rsplit_once(':')
+            .is_some_and(|(_, line)| line.parse::<u64>().is_ok())
+    {
+        return (message.to_string(), Some(location.to_string()));
+    }
+    (message.to_string(), None)
+}
+
+fn php_trace_marker() -> &'static Regex {
+    static MARKER: OnceLock<Regex> = OnceLock::new();
+    MARKER
+        .get_or_init(|| Regex::new(r"(?m)^[\t ]*Stack trace:\r?$").expect("valid PHP trace marker"))
+}
+
+fn php_exception_sections(text: &str) -> Vec<ExceptionInfo> {
+    static NEXT: OnceLock<Regex> = OnceLock::new();
+    static CLASS: OnceLock<Regex> = OnceLock::new();
+    let next = NEXT
+        .get_or_init(|| Regex::new(r"(?m)^Next [\w\\]+: ").expect("valid PHP exception boundary"));
+    let class = CLASS.get_or_init(|| Regex::new(r"^[\w\\]+$").expect("valid PHP exception class"));
+    let boundaries: Vec<usize> = std::iter::once(0)
+        .chain(next.find_iter(text).map(|found| found.start()))
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let mut exceptions: Vec<ExceptionInfo> = boundaries
+        .windows(2)
+        .filter_map(|range| {
+            let section = text[range[0]..range[1]].trim();
+            let marker = php_trace_marker().find(section)?;
+            let headline = section[..marker.start()].trim_end();
+            let headline = headline
+                .strip_prefix("Uncaught ")
+                .or_else(|| headline.strip_prefix("Next "))
+                .unwrap_or(headline);
+            let (class_name, message) = headline.split_once(": ")?;
+            if !class.is_match(class_name) {
+                return None;
+            }
+            let (message, location) = exception_location(message, " in ");
+            location.as_ref()?;
+            Some(ExceptionInfo {
+                class_name: class_name.to_string(),
+                message,
+                location,
+                frames: stack_frames(&section[marker.end()..]),
+            })
+        })
+        .collect();
+    // PHP prints the earliest cause first and each enclosing exception after Next.
+    exceptions.reverse();
+    exceptions
+}
+
+fn exception_sections(text: &str) -> Vec<ExceptionInfo> {
+    static TRACE: OnceLock<Regex> = OnceLock::new();
+    let trace = TRACE.get_or_init(|| {
+        Regex::new(r"(?m)^[\t ]*\[stacktrace\]\r?$").expect("valid Monolog trace marker")
+    });
+    let mut exceptions = Vec::new();
+    for section in text.split("[previous exception]").map(str::trim) {
+        if let Some(section) = section.strip_prefix("[object] (")
+            && let Some((class_name, rest)) = section.split_once("(code:")
+        {
+            let (header, frames) = trace.find(rest).map_or((rest, ""), |marker| {
+                (&rest[..marker.start()], &rest[marker.end()..])
+            });
+            let header = header.trim_end();
+            let header = header.strip_suffix(')').unwrap_or(header);
+            let message = header.split_once("): ").map_or(header, |(_, text)| text);
+            let (mut message, location) = exception_location(message, " at ");
+            let embedded = php_exception_sections(&message);
+            if !embedded.is_empty()
+                && let Some(marker) = php_trace_marker().find(&message)
+            {
+                message = message[..marker.start()].trim_end().to_string();
+            }
+            exceptions.push(ExceptionInfo {
+                class_name: class_name.trim().to_string(),
+                message,
+                location,
+                frames: stack_frames(frames),
+            });
+            exceptions.extend(embedded);
+        } else {
+            let native = php_exception_sections(section);
+            if native.is_empty() {
+                exceptions.push(ExceptionInfo {
+                    class_name: "Exception".to_string(),
+                    message: section.lines().next().unwrap_or(section).to_string(),
+                    location: None,
+                    frames: stack_frames(section),
+                });
+            } else {
+                exceptions.extend(native);
+            }
+        }
+    }
+    exceptions
 }
 
 fn row(results: &Results, at: usize, detail: bool) -> Result<Value, String> {
@@ -850,17 +922,28 @@ fn row(results: &Results, at: usize, detail: bool) -> Result<Value, String> {
         });
         if let Some(start) = pattern.find(value.as_str()) {
             message = value.as_str()[..start.start()].to_string();
-            if detail {
-                context = decode_monolog_context(&raw[value.start() + start.start() + 1..]);
-                if let Some(Value::Object(values)) = context.as_mut()
-                    && let Some(exception) = values.remove("exception")
-                {
-                    if let Some(text) = exception.as_str() {
-                        exceptions = exception_sections(text);
-                    } else {
-                        values.insert("exception".to_string(), exception);
-                    }
+        }
+        if detail {
+            let body = &raw[value.start()..];
+            let mut message_end = body.len();
+            for start in pattern.find_iter(body).take(32) {
+                if let Some(decoded) = decode_monolog_context(&body[start.start() + 1..]) {
+                    context = Some(decoded);
+                    message_end = start.start();
+                    break;
                 }
+            }
+            if let Some(Value::Object(values)) = context.as_mut()
+                && let Some(exception) = values.remove("exception")
+            {
+                if let Some(text) = exception.as_str() {
+                    exceptions = exception_sections(text);
+                } else {
+                    values.insert("exception".to_string(), exception);
+                }
+            }
+            if exceptions.is_empty() {
+                exceptions = php_exception_sections(&body[..message_end]);
             }
         }
     }
