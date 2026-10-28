@@ -18,12 +18,12 @@ final class MessageContent: NSObject {
     let decodedMessage: String?
     var languages: String { Array(Set(payloads.map { $0.kind.rawValue })).sorted().joined(separator: " · ") }
 
-    private static let blockLimit = 262_144
-    private static let outputLimit = 4_194_304
+    private static let blockLimit = 16_777_216
+    private static let outputLimit = 67_108_864
     private static let cache: NSCache<NSString, MessageContent> = {
         let cache = NSCache<NSString, MessageContent>()
         cache.countLimit = 24
-        cache.totalCostLimit = 16_777_216
+        cache.totalCostLimit = 134_217_728
         return cache
     }()
 

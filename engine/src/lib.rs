@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 const PREVIEW_LIMIT: usize = 16 * 1024;
-const DETAIL_LIMIT: usize = 2 * 1024 * 1024;
+const DETAIL_LIMIT: usize = 16 * 1024 * 1024;
 const LEVELS: [&str; 7] = ["TRACE", "DEBUG", "INFO", "NOTICE", "WARN", "ERROR", "FATAL"];
 
 #[derive(Clone)]
@@ -475,7 +475,7 @@ fn run_query(index: Arc<Index>, query: Query) -> Result<Results, String> {
                     .map_err(|error| error.to_string())?;
             }
             // Search every physical line, including the full body of long entries.
-            // Literal/regex matches are line based, as in grep and klogg.
+            // Literal and regular-expression matches apply to individual lines.
             let mut remaining = entry.length;
             let mut line_number = entry.line;
             while remaining > 0 {
@@ -685,7 +685,7 @@ fn highlight_previews(results: &Results, at: usize, entry: &Entry) -> Result<Vec
                 })
             })
             .collect();
-        previews.push(json!({"line":location.line,"start":begin,
+        previews.push(json!({"rule":location.rule,"line":location.line,"start":begin,
             "text":format!("{prefix}{excerpt}{suffix}"),"highlights":spans}));
     }
     Ok(previews)

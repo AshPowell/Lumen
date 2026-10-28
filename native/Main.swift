@@ -22,7 +22,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         window.title = "Lumen"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
-        window.backgroundColor = Palette.sidebarNS
+        window.backgroundColor = .windowBackgroundColor
+        window.titlebarSeparatorStyle = .none
         window.contentMinSize = NSSize(width: 1100, height: 750)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: RootView(workspace: workspace))
@@ -111,6 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("Auto-scroll to Latest", key: "a", modifiers: [.command, .shift], to: view) { [workspace] in workspace.autoScroll.toggle() }
         add("Jump to Live", key: "j", modifiers: [.command, .shift], to: view, action: workspace.jumpToLive)
         add("Show Inspector", key: "i", modifiers: [.command, .option], to: view) { [workspace] in workspace.inspectorVisible.toggle() }
+        add("Show Timeline", key: "t", modifiers: [.command, .shift], to: view) { [workspace] in workspace.timelineVisible.toggle() }
         add("Open Entry in Window", key: "\r", modifiers: [.command, .option], to: view) { [workspace] in
             if let position = workspace.selectedPosition { workspace.openEntryWindow(position) }
         }
@@ -166,6 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case "Pause Live Updates", "Resume Live Updates": item.title = workspace.follow ? "Pause Live Updates" : "Resume Live Updates"
             case "Auto-scroll to Latest": item.state = workspace.autoScroll ? .on : .off
             case "Show Inspector": item.state = workspace.inspectorVisible ? .on : .off
+            case "Show Timeline": item.state = workspace.timelineVisible ? .on : .off
             case "Wrap Entry Messages": item.state = workspace.wrapMessages ? .on : .off
             case "System", "Light", "Dark": item.state = item.title == workspace.appearance.name ? .on : .off
             default: break
@@ -228,6 +231,9 @@ enum LumenApplication {
                 exit(0)
             } catch { fputs("\(error.localizedDescription)\n", stderr); exit(1) }
         }
+        // Apply the native fading scrollbar preference only to this app, including
+        // SwiftUI scroll views, without changing the system-wide setting.
+        UserDefaults.standard.set("WhenScrolling", forKey: "AppleShowScrollBars")
         let application = NSApplication.shared
         let delegate = AppDelegate()
         application.delegate = delegate

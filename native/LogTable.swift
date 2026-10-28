@@ -1,38 +1,86 @@
 import AppKit
 import SwiftUI
 
+// The SwiftUI header and AppKit rows must use the same column positions.
+enum LogColumns {
+    static let lineRight: CGFloat = 49
+    static let timeX: CGFloat = 104
+    static let levelX: CGFloat = 210
+    static let levelWidth: CGFloat = 69
+    static let messageX: CGFloat = 288
+}
+
 enum Syntax {
     static func highlightColour(_ highlight: TextHighlight, rules: [HighlightRule]) -> NSColor {
         guard rules.indices.contains(highlight.rule) else { return Palette.highlights[0] }
         return Palette.highlights[rules[highlight.rule].colour % Palette.highlights.count]
     }
+    static func highlightBackgroundColour(_ highlight: TextHighlight, rules: [HighlightRule]) -> NSColor {
+        guard rules.indices.contains(highlight.rule) else { return Palette.highlightBackgrounds[0] }
+        return Palette.highlightBackgrounds[rules[highlight.rule].colour % Palette.highlightBackgrounds.count]
+    }
     static let font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
     static let patterns: [(NSRegularExpression, NSColor)] = [
-        (#"\"(?:[^\"\\]|\\.)*\"|'[^']*'"#, Palette.native(light: 0x3B672E, dark: 0xB0CCA9)),
         (#"\b(?:true|false|null|nil)\b"#, Palette.native(light: 0x704B9A, dark: 0xD0B6E2)),
-        (#"\b\d+(?:\.\d+)?\b"#, Palette.native(light: 0x3B5E87, dark: 0xBCCEE3)),
+        (#"-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b"#, Palette.native(light: 0x3B5E87, dark: 0xBCCEE3)),
+        (#"\"(?:[^\"\\]|\\.)*\"|'[^']*'"#, Palette.native(light: 0x3B672E, dark: 0xB0CCA9)),
         (#"\b(?:[A-Za-z_][A-Za-z0-9_]*)(?=\s*[=:])"#, Palette.native(light: 0x206871, dark: 0x99CFD0)),
         (#"\"(?:[^\"\\]|\\.)*\"(?=\s*:)"#, Palette.native(light: 0x206871, dark: 0x99CFD0)),
         (#"(?<=<)[\p{L}_:][\p{L}\p{N}_.:-]*|(?<=</)[\p{L}_:][\p{L}\p{N}_.:-]*"#, Palette.native(light: 0x704B9A, dark: 0xD0B6E2)),
-        (#"[\p{L}_:][\p{L}\p{N}_.:-]*(?=\s*=)"#, Palette.native(light: 0x206871, dark: 0x99CFD0)),
+        (#"(?<![\p{L}\p{N}_.:-])[\p{L}_:][\p{L}\p{N}_.:-]*(?=\s*=)"#, Palette.native(light: 0x206871, dark: 0x99CFD0)),
         (#"&(?:#[0-9]+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);"#, Palette.native(light: 0x805600, dark: 0xE7CC8B)),
         (#"<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[|\]\]>|<\?[\s\S]*?(?:\?>|$)"#, Palette.mutedNS)
     ].compactMap { pattern, colour in (try? NSRegularExpression(pattern: pattern)).map { ($0, colour) } }
 
-    static func attributed(_ text: String, highlights: [TextHighlight] = [], rules: [HighlightRule] = [], fontSize: CGFloat = 13) -> NSAttributedString {
+    static func tokenRanges(in text: String) -> [[NSRange]] {
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return patterns.map { regex, _ in
+            var ranges: [NSRange] = []
+            regex.enumerateMatches(in: text, range: range) { match, _, _ in
+                if let match { ranges.append(match.range) }
+            }
+            return ranges
+        }
+    }
+
+    private static func intersections(_ ranges: [NSRange], with range: NSRange) -> [NSRange] {
+        var lower = 0
+        var upper = ranges.count
+        while lower < upper {
+            let middle = (lower + upper) / 2
+            if NSMaxRange(ranges[middle]) <= range.location { lower = middle + 1 }
+            else { upper = middle }
+        }
+        var matches: [NSRange] = []
+        while lower < ranges.count, ranges[lower].location < NSMaxRange(range) {
+            let overlap = NSIntersectionRange(ranges[lower], range)
+            matches.append(NSRange(location: overlap.location - range.location, length: overlap.length))
+            lower += 1
+        }
+        return matches
+    }
+
+    static func attributed(_ text: String, highlights: [TextHighlight] = [], rules: [HighlightRule] = [], fontSize: CGFloat = 13, textColour: NSColor = Palette.textNS, tokenRanges: [[NSRange]]? = nil, offset: Int = 0) -> NSAttributedString {
         let result = NSMutableAttributedString(string: text, attributes: [
-            .font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular), .foregroundColor: Palette.textNS
+            .font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular), .foregroundColor: textColour
         ])
         let range = NSRange(location: 0, length: result.length)
-        for (regex, colour) in patterns {
-            regex.enumerateMatches(in: text, range: range) { match, _, _ in
-                if let match { result.addAttribute(.foregroundColor, value: colour, range: match.range) }
+        for (index, pattern) in patterns.enumerated() {
+            let (regex, colour) = pattern
+            if let tokenRanges {
+                for match in intersections(tokenRanges[index], with: NSRange(location: offset, length: result.length)) {
+                    result.addAttribute(.foregroundColor, value: colour, range: match)
+                }
+            } else {
+                regex.enumerateMatches(in: text, range: range) { match, _, _ in
+                    if let match { result.addAttribute(.foregroundColor, value: colour, range: match.range) }
+                }
             }
         }
         for highlight in highlights where rules.indices.contains(highlight.rule) && highlight.start + highlight.length <= result.length {
             let colour = highlightColour(highlight, rules: rules)
             let range = NSRange(location: highlight.start, length: highlight.length)
-            result.addAttributes([.backgroundColor: colour.withAlphaComponent(0.23), .foregroundColor: colour], range: range)
+            result.addAttributes([.backgroundColor: highlightBackgroundColour(highlight, rules: rules), .foregroundColor: colour], range: range)
         }
         return result
     }
@@ -55,6 +103,23 @@ private final class ActionButton: NSButton {
     @objc private func invoke() { actionHandler?() }
 }
 
+private final class SourceLinkButton: NSButton {
+    var openSource: (() -> Void)?
+    init(reference: SourceReference, frame: NSRect, openSource: @escaping () -> Void) {
+        super.init(frame: frame)
+        title = ""
+        isBordered = false
+        toolTip = "Open \(reference.location.path):\(reference.location.line) in VS Code"
+        setAccessibilityLabel(toolTip)
+        target = self
+        action = #selector(openFile)
+        self.openSource = openSource
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+    @objc private func openFile() { openSource?() }
+}
+
 private final class LogCell: NSTableCellView {
     var row: LogRow?
     var rules: [HighlightRule] = []
@@ -68,13 +133,23 @@ private final class LogCell: NSTableCellView {
     var disclosure: ActionButton?
     var bookmark: ActionButton?
     var matchBadge: ActionButton?
+    private var messageReferences: [SourceReference] = []
+    private var previewReferences: [SourceReference] = []
+    private var sourceButtons: [SourceLinkButton] = []
+    private var sourceButtonsSize: NSSize?
+    private var openSource: ((SourceLocation) -> Void)?
     override var isFlipped: Bool { true }
 
     func configure(row: LogRow, rules: [HighlightRule], expanded: Bool, bookmarked: Bool, fontSize: CGFloat, wrap: Bool, preview: String, previewHighlights: [TextHighlight],
+                   previewReferences: [SourceReference], openSource: @escaping (SourceLocation) -> Void,
                    toggle: @escaping () -> Void, mark: @escaping () -> Void, revealMatches: @escaping () -> Void) {
         self.row = row; self.rules = rules; self.expanded = expanded; self.bookmarked = bookmarked
         self.fontSize = fontSize; self.wrap = wrap; self.expandedPreview = preview
         self.previewHighlights = previewHighlights
+        self.messageReferences = SourceReference.find(in: row.message)
+        self.previewReferences = previewReferences
+        self.openSource = openSource
+        sourceButtonsSize = nil
         subviews.forEach { $0.removeFromSuperview() }
         if row.lines > 1 {
             let button = ActionButton(symbol: expanded ? "chevron.down" : "chevron.right", help: expanded ? "Collapse this entry’s stack-trace preview. Space also toggles the selected entry." : "Expand this \(row.lines)-line entry to preview its stack trace. Select it for full details below.", action: toggle)
@@ -107,6 +182,7 @@ private final class LogCell: NSTableCellView {
         setAccessibilityElement(true)
         setAccessibilityLabel("Line \(row.line), \(row.level), \(row.time), \(row.message)\(matches.isEmpty ? "" : ", \(matches.count) highlight terms matched")")
         needsDisplay = true
+        needsLayout = true
     }
 
     override func layout() {
@@ -114,41 +190,89 @@ private final class LogCell: NSTableCellView {
         disclosure?.frame = NSRect(x: 58, y: 12, width: 14, height: 14)
         bookmark?.frame = NSRect(x: 76, y: 11, width: 15, height: 16)
         matchBadge?.frame = wrap ? NSRect(x: 103, y: 34, width: 176, height: 20) : NSRect(x: max(295, bounds.width - 170), y: 8, width: 155, height: 24)
+        // Adding and removing controls invalidates the containing window's
+        // constraints. Keep them stable on repeated layout passes so AppKit can
+        // finish laying out the log when a file contains source references.
+        guard sourceButtonsSize != bounds.size else { return }
+        sourceButtonsSize = bounds.size
+        sourceButtons.forEach { $0.removeFromSuperview() }
+        sourceButtons = []
+        guard let row else { return }
+        addSourceButtons(text: row.message, references: messageReferences, rect: messageRect, size: fontSize, spacing: 4, wraps: wrap)
+        if expanded {
+            addSourceButtons(text: expandedPreview, references: previewReferences, rect: previewRect, size: fontSize - 1, spacing: 3, wraps: true)
+        }
+    }
+
+    private var messageRect: NSRect {
+        NSRect(x: LogColumns.messageX, y: 10, width: max(100, bounds.width - LogColumns.messageX - 20 - (!wrap && matchBadge != nil ? 175 : 0)), height: baseHeight - 15)
+    }
+
+    private var previewRect: NSRect {
+        NSRect(x: LogColumns.messageX + 12, y: baseHeight + 3, width: max(100, bounds.width - LogColumns.messageX - 32), height: max(0, bounds.height - baseHeight - 10))
+    }
+
+    private func addSourceButtons(text: String, references: [SourceReference], rect: NSRect, size: CGFloat, spacing: CGFloat, wraps: Bool) {
+        guard !references.isEmpty, rect.height > 0 else { return }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = spacing
+        paragraph.lineBreakMode = wraps ? .byWordWrapping : .byClipping
+        let storage = NSTextStorage(string: text, attributes: [.font: NSFont.monospacedSystemFont(ofSize: size, weight: .regular), .paragraphStyle: paragraph])
+        let manager = NSLayoutManager()
+        let container = NSTextContainer(containerSize: rect.size)
+        container.lineFragmentPadding = 0
+        storage.addLayoutManager(manager)
+        manager.addTextContainer(container)
+        let visible = manager.glyphRange(for: container)
+        for reference in references {
+            let glyphs = NSIntersectionRange(manager.glyphRange(forCharacterRange: reference.range, actualCharacterRange: nil), visible)
+            guard glyphs.length > 0 else { continue }
+            manager.enumerateEnclosingRects(forGlyphRange: glyphs, withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0), in: container) { [self] area, _ in
+                let frame = area.offsetBy(dx: rect.minX, dy: rect.minY).intersection(rect).intersection(self.bounds)
+                guard !frame.isEmpty else { return }
+                let button = SourceLinkButton(reference: reference, frame: frame) { [weak self] in self?.openSource?(reference.location) }
+                self.addSubview(button)
+                self.sourceButtons.append(button)
+            }
+        }
     }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let row else { return }
         let smallFont = NSFont.monospacedSystemFont(ofSize: min(fontSize - 1, 12), weight: .regular)
         let line = NSString(string: "\(row.line)")
-        line.draw(at: NSPoint(x: max(8, 49 - line.size(withAttributes: [.font: smallFont]).width), y: 12), withAttributes: [.font: smallFont, .foregroundColor: Palette.mutedNS])
+        line.draw(at: NSPoint(x: max(8, LogColumns.lineRight - line.size(withAttributes: [.font: smallFont]).width), y: 12), withAttributes: [.font: smallFont, .foregroundColor: Palette.mutedNS])
         if wrap, row.lines > 1 {
             NSString(string: "+\(row.lines - 1)").draw(at: NSPoint(x: 18, y: 33), withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 9, weight: .regular), .foregroundColor: Palette.mutedNS])
         }
-        NSString(string: row.time).draw(at: NSPoint(x: 104, y: 12), withAttributes: [.font: smallFont, .foregroundColor: Palette.mutedNS])
+        NSString(string: row.time).draw(at: NSPoint(x: LogColumns.timeX, y: 12), withAttributes: [.font: smallFont, .foregroundColor: Palette.mutedNS])
         let colour = NSColor(Palette.level(row.level))
         colour.withAlphaComponent(0.09).setFill()
-        NSBezierPath(roundedRect: NSRect(x: 210, y: 9, width: 69, height: 22), xRadius: 4, yRadius: 4).fill()
+        let levelRect = NSRect(x: LogColumns.levelX, y: 9, width: LogColumns.levelWidth, height: 22)
+        NSBezierPath(roundedRect: levelRect, xRadius: 4, yRadius: 4).fill()
         let level = NSString(string: row.level)
         let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: 10, weight: .medium), .foregroundColor: colour]
-        level.draw(at: NSPoint(x: 243 - level.size(withAttributes: attributes).width / 2, y: 13), withAttributes: attributes)
+        level.draw(at: NSPoint(x: levelRect.midX - level.size(withAttributes: attributes).width / 2, y: 13), withAttributes: attributes)
         NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(rect: NSRect(x: 287, y: 0, width: max(0, bounds.width - 300), height: bounds.height)).addClip()
+        NSBezierPath(rect: NSRect(x: LogColumns.messageX - 1, y: 0, width: max(0, bounds.width - LogColumns.messageX - 12), height: bounds.height)).addClip()
         let message = NSMutableAttributedString(attributedString: Syntax.attributed(row.message, highlights: row.highlights, rules: rules, fontSize: fontSize))
+        SourceReference.addLinks(to: message, references: messageReferences)
         let paragraph = NSMutableParagraphStyle(); paragraph.lineSpacing = 4
         paragraph.lineBreakMode = wrap ? .byWordWrapping : .byClipping
         message.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: message.length))
-        message.draw(with: NSRect(x: 288, y: 10, width: max(100, bounds.width - 308 - (!wrap && matchBadge != nil ? 175 : 0)), height: baseHeight - 15),
+        message.draw(with: messageRect,
                      options: wrap ? [.usesLineFragmentOrigin, .truncatesLastVisibleLine] : [.truncatesLastVisibleLine])
         if expanded {
             let paragraph = NSMutableParagraphStyle(); paragraph.lineSpacing = 3
             let body = NSMutableAttributedString(attributedString: Syntax.attributed(expandedPreview, highlights: previewHighlights, rules: rules, fontSize: fontSize - 1))
+            SourceReference.addLinks(to: body, references: previewReferences)
             body.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: body.length))
-            body.draw(in: NSRect(x: 300, y: baseHeight + 3, width: max(100, bounds.width - 320), height: bounds.height - baseHeight - 10))
+            body.draw(in: previewRect)
         }
         NSGraphicsContext.restoreGraphicsState()
         if expanded {
             NSColor(Palette.accent).withAlphaComponent(0.35).setFill()
-            NSRect(x: 288, y: baseHeight + 3, width: 2, height: max(0, bounds.height - baseHeight - 16)).fill()
+            NSRect(x: LogColumns.messageX, y: baseHeight + 3, width: 2, height: max(0, bounds.height - baseHeight - 16)).fill()
         }
         Palette.mutedNS.withAlphaComponent(0.14).setFill()
         NSRect(x: 100, y: bounds.height - 1, width: bounds.width - 100, height: 0.5).fill()
@@ -190,9 +314,11 @@ struct LogTable: NSViewRepresentable {
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = true
         scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
         scroll.backgroundColor = Palette.backgroundNS
         scroll.drawsBackground = true
         let table = NativeTable()
+        table.style = .plain
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("entry"))
         column.isEditable = false
         column.width = 1200; column.minWidth = 700
@@ -251,7 +377,11 @@ struct LogTable: NSViewRepresentable {
                 } else { coordinator.heights.removeValue(forKey: position) }
             }
             let rows = IndexSet(changed)
-            table.noteHeightOfRows(withIndexesChanged: rows)
+            // Finish resizing before reloading cells so reused views keep the correct height.
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                table.noteHeightOfRows(withIndexesChanged: rows)
+            }
             table.reloadData(forRowIndexes: table.rows(in: scroll.documentVisibleRect).indexSet, columnIndexes: IndexSet(integer: 0))
         }
         if let position = workspace.selectedPosition, table.selectedRow != position, position < table.numberOfRows {
@@ -322,16 +452,24 @@ struct LogTable: NSViewRepresentable {
             let cell = tableView.makeView(withIdentifier: identifier, owner: nil) as? LogCell ?? LogCell()
             cell.identifier = identifier
             var preview = row.preview.replacingOccurrences(of: "\\\\", with: "\\")
+            var previewFrames: [LogFrame] = []
             if workspace.expanded.contains(position), let detail = workspace.results?.row(position, detail: true), let exception = detail.preferredException {
                 let application = exception.hasProjectFrames ? exception.frames.filter(\.application) : []
-                preview = (application.isEmpty ? Array(exception.frames.prefix(4)) : Array(application.prefix(4))).map { frame in
+                previewFrames = application.isEmpty ? Array(exception.frames.prefix(4)) : Array(application.prefix(4))
+                preview = previewFrames.map { frame in
                     "#\(frame.number) \(frame.shortFile)\(frame.line.map { ":\($0)" } ?? "")\n   \(frame.call)"
                 }.joined(separator: "\n")
             }
+            let previewReferences: [SourceReference] = workspace.expanded.contains(position) ? SourceReference.find(in: preview).map { reference in
+                guard let frame = previewFrames.first(where: { $0.shortFile == reference.location.path && $0.line == reference.location.line }) else { return reference }
+                return SourceReference(range: reference.range, location: SourceLocation(path: frame.file, line: reference.location.line))
+            } : []
+            let logURL = workspace.active?.url
             cell.configure(row: row, rules: workspace.rules, expanded: workspace.expanded.contains(position),
                            bookmarked: workspace.active?.bookmarks.contains(row.id) ?? false,
                            fontSize: workspace.fontSize, wrap: workspace.wrapMessages, preview: preview,
-                           previewHighlights: workspace.expanded.contains(position) ? workspace.results?.highlights(in: preview) ?? [] : [], toggle: { [weak self] in
+                           previewHighlights: workspace.expanded.contains(position) ? workspace.results?.highlights(in: preview) ?? [] : [],
+                           previewReferences: previewReferences, openSource: { [weak self] location in self?.workspace.openSource(location, relativeTo: logURL) }, toggle: { [weak self] in
                 guard let self else { return }
                 if self.workspace.expanded.contains(position) { self.workspace.expanded.remove(position) }
                 else { self.workspace.expanded.insert(position) }
@@ -355,6 +493,102 @@ private extension NSRange {
     var indexSet: IndexSet { location == NSNotFound ? IndexSet() : IndexSet(integersIn: location..<(location + length)) }
 }
 
+private final class DetailTextContainer: NSView {
+    let scroll = NSScrollView()
+    var changePage: ((Int) -> Void)?
+    var jumpToHighlight: ((Bool) -> Void)?
+    private let previous = NSButton(title: "Previous", target: nil, action: nil)
+    private let next = NSButton(title: "Next", target: nil, action: nil)
+    private let part = NSTextField(string: "1")
+    private let total = NSTextField(labelWithString: "")
+    private let controls = NSStackView()
+    private let pagingControls = NSStackView()
+    private let highlightControls = NSStackView()
+    private let previousHighlight = NSButton(title: "Previous highlight", target: nil, action: nil)
+    private let nextHighlight = NSButton(title: "Next highlight", target: nil, action: nil)
+    private let highlightCount = NSTextField(labelWithString: "")
+    private var controlsHeight: NSLayoutConstraint!
+    private var page = 0
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        previous.target = self; previous.action = #selector(previousPage(_:))
+        next.target = self; next.action = #selector(nextPage(_:))
+        part.target = self; part.action = #selector(selectPage(_:))
+        previousHighlight.target = self; previousHighlight.action = #selector(previousMatch(_:))
+        nextHighlight.target = self; nextHighlight.action = #selector(nextMatch(_:))
+        previousHighlight.toolTip = "Jump to the previous highlighted match in this view, wrapping to the last match when necessary."
+        nextHighlight.toolTip = "Jump to the next highlighted match in this view, including matches in other parts of a long entry."
+        highlightCount.setAccessibilityLabel("Highlighted matches")
+        part.setAccessibilityLabel("Message part")
+        part.toolTip = "Enter a part number and press Return. Copy Entry copies the complete original entry."
+        controls.orientation = .horizontal
+        controls.alignment = .centerY
+        controls.spacing = 18
+        pagingControls.orientation = .horizontal
+        pagingControls.alignment = .centerY
+        pagingControls.spacing = 8
+        highlightControls.orientation = .horizontal
+        highlightControls.alignment = .centerY
+        highlightControls.spacing = 8
+        for view in [previous, NSTextField(labelWithString: "Part"), part, total, next] {
+            pagingControls.addArrangedSubview(view)
+        }
+        for view in [previousHighlight, highlightCount, nextHighlight] { highlightControls.addArrangedSubview(view) }
+        controls.addArrangedSubview(pagingControls)
+        controls.addArrangedSubview(highlightControls)
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        controls.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(scroll)
+        addSubview(controls)
+        controlsHeight = controls.heightAnchor.constraint(equalToConstant: 0)
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: controls.topAnchor),
+            controls.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 18),
+            controls.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -18),
+            controls.bottomAnchor.constraint(equalTo: bottomAnchor),
+            controlsHeight, part.widthAnchor.constraint(equalToConstant: 56)
+        ])
+        showPage(0, count: 1)
+        showHighlights(count: 0, current: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func showPage(_ page: Int, count: Int) {
+        self.page = page
+        pagingControls.isHidden = count < 2
+        part.integerValue = page + 1
+        total.stringValue = "of \(count)"
+        previous.isEnabled = page > 0
+        next.isEnabled = page + 1 < count
+        updateControlsVisibility()
+    }
+
+    func showHighlights(count: Int, current: Int?) {
+        highlightControls.isHidden = count == 0
+        highlightCount.stringValue = current.map { "\($0 + 1) of \(count) highlights" } ?? "\(count) \(count == 1 ? "highlight" : "highlights")"
+        previousHighlight.isEnabled = count > 0
+        nextHighlight.isEnabled = count > 0
+        updateControlsVisibility()
+    }
+
+    private func updateControlsVisibility() {
+        let hidden = pagingControls.isHidden && highlightControls.isHidden
+        controls.isHidden = hidden
+        controlsHeight.constant = hidden ? 0 : 36
+    }
+
+    @objc private func previousPage(_ sender: Any?) { changePage?(page - 1) }
+    @objc private func nextPage(_ sender: Any?) { changePage?(page + 1) }
+    @objc private func selectPage(_ sender: Any?) { changePage?(max(1, part.integerValue) - 1) }
+    @objc private func previousMatch(_ sender: Any?) { jumpToHighlight?(true) }
+    @objc private func nextMatch(_ sender: Any?) { jumpToHighlight?(false) }
+}
+
 struct DetailText: NSViewRepresentable {
     let row: LogRow
     let rules: [HighlightRule]
@@ -362,50 +596,254 @@ struct DetailText: NSViewRepresentable {
     var contentOverride: String? = nil
     var fontSize: Double = 13
     var appearanceToken = ""
-    var results: LogResults? = nil
-    var highlighter: TextHighlighter? = nil
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
+    var initialHighlightRule: Int? = nil
+    var openSource: ((SourceLocation) -> Void)? = nil
+    func makeNSView(context: Context) -> NSView {
+        let container = DetailTextContainer(frame: .zero)
+        let scroll = container.scroll
         scroll.hasVerticalScroller = true
-        scroll.drawsBackground = false
-        let text = NSTextView()
+        scroll.scrollerStyle = .overlay
+        scroll.autohidesScrollers = true
+        scroll.backgroundColor = Palette.readingBackgroundNS
+        scroll.drawsBackground = true
+        let text = NSTextView(usingTextLayoutManager: true)
         text.isEditable = false
         text.isSelectable = true
-        text.drawsBackground = false
+        text.delegate = context.coordinator
+        text.linkTextAttributes = [.underlineStyle: NSUnderlineStyle.single.rawValue]
+        text.backgroundColor = Palette.readingBackgroundNS
+        text.drawsBackground = true
         text.textContainerInset = NSSize(width: 18, height: 16)
         text.autoresizingMask = [.width]
         text.isVerticallyResizable = true
         text.isHorizontallyResizable = false
         text.textContainer?.widthTracksTextView = true
         text.minSize = .zero; text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        (text.textLayoutManager?.textContentManager as? NSTextContentStorage)?.delegate = context.coordinator
         scroll.documentView = text
-        return scroll
-    }
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let text = scroll.documentView as? NSTextView else { return }
-        var content = contentOverride ?? row.raw
-        var highlights = contentOverride == nil ? row.highlights : []
-        if pretty { content = MessageContent.read(content).formatted }
-        if let highlighter { highlights = highlighter.highlights(in: content) }
-        else if contentOverride != nil || pretty { highlights = results?.highlights(in: content) ?? [] }
-        if text.string != content || context.coordinator.ruleIDs != rules || context.coordinator.fontSize != fontSize || context.coordinator.appearance != appearanceToken || context.coordinator.pretty != pretty || context.coordinator.highlightRanges != highlights {
-            let attributed = NSMutableAttributedString(attributedString: Syntax.attributed(content, highlights: highlights, rules: rules, fontSize: fontSize))
-            let paragraph = NSMutableParagraphStyle(); paragraph.lineSpacing = 5
-            attributed.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: attributed.length))
-            text.textStorage?.setAttributedString(attributed)
-            context.coordinator.ruleIDs = rules
-            context.coordinator.fontSize = fontSize
-            context.coordinator.appearance = appearanceToken
-            context.coordinator.pretty = pretty
-            context.coordinator.highlightRanges = highlights
+        context.coordinator.container = container
+        container.changePage = { [weak coordinator = context.coordinator, weak text] page in
+            guard let text else { return }
+            coordinator?.showPage(page, in: text)
         }
+        container.jumpToHighlight = { [weak coordinator = context.coordinator, weak text] backwards in
+            guard let text else { return }
+            coordinator?.jumpToHighlight(backwards: backwards, in: text)
+        }
+        return container
+    }
+    func updateNSView(_ view: NSView, context: Context) {
+        guard let container = view as? DetailTextContainer,
+              let text = container.scroll.documentView as? NSTextView else { return }
+        context.coordinator.update(text, source: contentOverride ?? row.raw, pretty: pretty,
+                                   rules: rules, fontSize: fontSize, appearance: appearanceToken,
+                                   initialHighlightRule: initialHighlightRule)
+        context.coordinator.openSource = openSource
     }
     func makeCoordinator() -> Coordinator { Coordinator() }
-    class Coordinator {
-        var ruleIDs: [HighlightRule] = []
+    static func dismantleNSView(_ view: NSView, coordinator: Coordinator) {
+        coordinator.pending?.cancel()
+        coordinator.generation += 1
+    }
+
+    final class Coordinator: NSObject, NSTextContentStorageDelegate, NSTextViewDelegate {
+        private static let worker = DispatchQueue(label: "app.lumen.detail-text", qos: .userInitiated)
+        private var source: String?
+        private var content: String?
+        private var rules: [HighlightRule] = []
+        private var tokenRanges: [[NSRange]] = []
+        private var sourceReferences: [SourceReference] = []
+        var openSource: ((SourceLocation) -> Void)?
+        private var highlightRanges: [TextHighlight] = []
+        private var navigationRanges: [NSRange] = []
+        private var currentHighlight: Int?
+        private var navigationSelection: NSRange?
+        private var initialHighlightRule: Int?
+        private var pages: [NSRange] = []
+        private var pageOffset = 0
+        private var pretty = false
+        fileprivate weak var container: DetailTextContainer?
         var fontSize: Double = 0
         var appearance = ""
-        var pretty = false
-        var highlightRanges: [TextHighlight] = []
+        var pending: DispatchWorkItem?
+        var generation = 0
+
+        func update(_ text: NSTextView, source: String, pretty: Bool, rules: [HighlightRule], fontSize: Double, appearance: String, initialHighlightRule: Int? = nil) {
+            let contentChanged = self.source != source || self.pretty != pretty || self.rules != rules
+            let styleChanged = self.fontSize != fontSize || self.appearance != appearance
+            let jumpChanged = self.initialHighlightRule != initialHighlightRule
+            self.initialHighlightRule = initialHighlightRule
+            self.fontSize = fontSize
+            self.appearance = appearance
+            guard contentChanged else {
+                if styleChanged, let content { install(content, in: text, replace: false) }
+                if jumpChanged { jumpToInitialHighlight(in: text) }
+                return
+            }
+            self.source = source
+            self.pretty = pretty
+            self.rules = rules
+            pending?.cancel()
+            generation += 1
+            let requestedGeneration = generation
+            content = nil
+            tokenRanges = []
+            sourceReferences = []
+            highlightRanges = []
+            navigationRanges = []
+            currentHighlight = nil
+            navigationSelection = nil
+            container?.showPage(0, count: 1)
+            container?.showHighlights(count: 0, current: nil)
+            text.string = "Preparing message…"
+            let work = DispatchWorkItem { [weak self, weak text] in
+                let content = pretty ? MessageContent.read(source).formatted : source
+                let tokens = Syntax.tokenRanges(in: content)
+                let references = SourceReference.find(in: content)
+                let highlights = TextHighlighter(rules: rules).highlights(in: content)
+                let ranges: [NSRange] = highlights.map { NSRange(location: $0.start, length: $0.length) }
+                let uniqueRanges = Set<NSRange>(ranges)
+                let navigation: [NSRange] = uniqueRanges.sorted { left, right in
+                    left.location == right.location ? left.length < right.length : left.location < right.location
+                }
+                let pages = Self.pageRanges(in: content)
+                DispatchQueue.main.async {
+                    guard let self, let text, self.generation == requestedGeneration else { return }
+                    self.content = content
+                    self.tokenRanges = tokens
+                    self.sourceReferences = references
+                    self.highlightRanges = highlights
+                    self.navigationRanges = navigation
+                    self.pages = pages
+                    self.showPage(0, in: text)
+                    self.jumpToInitialHighlight(in: text)
+                }
+            }
+            pending = work
+            Self.worker.async(execute: work)
+        }
+
+        func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+            guard let url = link as? URL, let location = SourceLocation(link: url) else { return false }
+            openSource?(location)
+            return true
+        }
+
+        private static func pageRanges(in content: String) -> [NSRange] {
+            let limit = 65_536
+            let original = content as NSString
+            var lineLength = 0
+            let hasLongLine = content.utf16.contains { unit in
+                lineLength = unit == 10 || unit == 13 ? 0 : lineLength + 1
+                return lineLength > limit
+            }
+            guard hasLongLine else { return [NSRange(location: 0, length: original.length)] }
+            var pages: [NSRange] = []
+            var start = 0
+            while start < original.length {
+                var end = min(original.length, start + limit)
+                if end < original.length {
+                    let newline = original.range(of: "\n", options: .backwards, range: NSRange(location: start, length: end - start))
+                    if newline.location != NSNotFound { end = NSMaxRange(newline) }
+                    else {
+                        let boundary = original.rangeOfComposedCharacterSequence(at: end)
+                        end = boundary.location > start ? boundary.location : NSMaxRange(boundary)
+                    }
+                }
+                pages.append(NSRange(location: start, length: end - start))
+                start = end
+            }
+            return pages
+        }
+
+        func showPage(_ page: Int, in text: NSTextView) {
+            guard let content, !pages.isEmpty else { return }
+            let page = min(pages.count - 1, max(0, page))
+            let range = pages[page]
+            pageOffset = range.location
+            currentHighlight = nil
+            navigationSelection = nil
+            install((content as NSString).substring(with: range), in: text, replace: true)
+            text.setSelectedRange(NSRange(location: 0, length: 0))
+            text.scrollRangeToVisible(NSRange(location: 0, length: 0))
+            container?.showPage(page, count: pages.count)
+            container?.showHighlights(count: navigationRanges.count, current: nil)
+        }
+
+        private func jumpToInitialHighlight(in text: NSTextView) {
+            guard let rule = initialHighlightRule,
+                  let highlight = highlightRanges.first(where: { $0.rule == rule }),
+                  let index = navigationRanges.firstIndex(of: NSRange(location: highlight.start, length: highlight.length)) else { return }
+            showHighlight(index, in: text)
+        }
+
+        func jumpToHighlight(backwards: Bool, in text: NSTextView) {
+            guard !navigationRanges.isEmpty else { return }
+            let selected = text.selectedRange()
+            let documentSelection = NSRange(location: pageOffset + selected.location, length: selected.length)
+            let index: Int
+            if let currentHighlight, navigationSelection == documentSelection {
+                index = (currentHighlight + (backwards ? navigationRanges.count - 1 : 1)) % navigationRanges.count
+            } else if backwards {
+                index = navigationRanges.lastIndex(where: { $0.location < documentSelection.location }) ?? navigationRanges.count - 1
+            } else {
+                let start = NSMaxRange(documentSelection)
+                index = navigationRanges.firstIndex(where: { $0.location >= start }) ?? 0
+            }
+            showHighlight(index, in: text)
+        }
+
+        private func showHighlight(_ index: Int, in text: NSTextView) {
+            let match = navigationRanges[index]
+            guard let page = pages.firstIndex(where: { NSLocationInRange(match.location, $0) }) else { return }
+            if pageOffset != pages[page].location { showPage(page, in: text) }
+            let visible = NSIntersectionRange(match, pages[page])
+            let range = NSRange(location: visible.location - pageOffset, length: visible.length)
+            let selection = (text.string as NSString).rangeOfComposedCharacterSequences(for: range)
+            currentHighlight = index
+            navigationSelection = NSRange(location: pageOffset + selection.location, length: selection.length)
+            text.setSelectedRange(selection)
+            text.scrollRangeToVisible(selection)
+            text.showFindIndicator(for: selection)
+            container?.showHighlights(count: navigationRanges.count, current: index)
+        }
+
+        private func install(_ content: String, in text: NSTextView, replace: Bool) {
+            guard let storage = text.textStorage,
+                  let manager = text.textLayoutManager?.textContentManager else { return }
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineSpacing = 5
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular),
+                .foregroundColor: Palette.readingTextNS, .paragraphStyle: paragraph
+            ]
+            // TextKit 2 lays out visible paragraphs; colour them on demand rather
+            // than building an attributed string for every line of a large payload.
+            manager.performEditingTransaction {
+                if replace { storage.setAttributedString(NSAttributedString(string: content, attributes: attributes)) }
+                else { storage.setAttributes(attributes, range: NSRange(location: 0, length: storage.length)) }
+                SourceReference.addLinks(to: storage, references: sourceReferences, offset: pageOffset)
+            }
+        }
+
+        func textContentStorage(_ textContentStorage: NSTextContentStorage, textParagraphWith range: NSRange) -> NSTextParagraph? {
+            guard !tokenRanges.isEmpty, let storage = textContentStorage.textStorage,
+                  range.length > 0, NSMaxRange(range) <= storage.length else { return nil }
+            let original = storage.attributedSubstring(from: range)
+            let documentRange = NSRange(location: pageOffset + range.location, length: range.length)
+            let highlights = highlightRanges.compactMap { highlight -> TextHighlight? in
+                let overlap = NSIntersectionRange(NSRange(location: highlight.start, length: highlight.length), documentRange)
+                guard overlap.length > 0 else { return nil }
+                return TextHighlight(start: overlap.location - documentRange.location, length: overlap.length, rule: highlight.rule)
+            }
+            let attributed = NSMutableAttributedString(attributedString: Syntax.attributed(
+                original.string, highlights: highlights, rules: rules, fontSize: fontSize,
+                textColour: Palette.readingTextNS, tokenRanges: tokenRanges, offset: documentRange.location))
+            if let paragraph = original.attribute(.paragraphStyle, at: 0, effectiveRange: nil) {
+                attributed.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: attributed.length))
+            }
+            SourceReference.addLinks(to: attributed, references: sourceReferences, offset: documentRange.location)
+            return NSTextParagraph(attributedString: attributed)
+        }
     }
 }

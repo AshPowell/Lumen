@@ -5,8 +5,8 @@
     <key>CFBundleDisplayName</key><string>Lumen</string>
     <key>CFBundleExecutable</key><string>Lumen</string>
     <key>CFBundleIdentifier</key><string>app.lumen.logviewer</string>
-    <key>CFBundleVersion</key><string>12</string>
-    <key>CFBundleShortVersionString</key><string>0.7.4</string>
+    <key>CFBundleVersion</key><string>23</string>
+    <key>CFBundleShortVersionString</key><string>0.7.15</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>Lumen</string>
     <key>LSMinimumSystemVersion</key><string>26.0</string>

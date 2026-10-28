@@ -14,6 +14,8 @@ enum Palette {
     static let textNS = native(light: 0x1C2923, dark: 0xE6ECE8)
     static let mutedNS = native(light: 0x5B6C62, dark: 0x9EADA5)
     static let selectionNS = native(light: 0xDDEDE1, dark: 0x25382F)
+    static let readingBackgroundNS = NSColor.textBackgroundColor
+    static let readingTextNS = NSColor.textColor
     static let background = Color(nsColor: backgroundNS)
     static let sidebar = Color(nsColor: sidebarNS)
     static let panel = Color(nsColor: panelNS)
@@ -22,8 +24,14 @@ enum Palette {
     static let accent = Color(nsColor: native(light: 0x276C46, dark: 0xB8E3C2))
     static let text = Color(nsColor: textNS)
     static let muted = Color(nsColor: mutedNS)
-    static let highlights: [NSColor] = zip([0x805600, 0x205F9D, 0x8B3D81, 0x28673D, 0x9D4226, 0x6049A0],
-                                          [0xE7CC8B, 0xA4D1F3, 0xE0AED9, 0xA9DDB7, 0xF0B598, 0xBCB6F5])
+    static let readingBackground = Color(nsColor: readingBackgroundNS)
+    static let readingText = Color(nsColor: readingTextNS)
+    static let readingPanel = Color(nsColor: native(light: 0xF6F8F7, dark: 0x282E2A))
+    static let highlights: [NSColor] = zip([0x5C4300, 0x204F80, 0x71305F, 0x245837, 0x7D3528, 0x51407D],
+                                          [0xFFE9A6, 0xD3E8FF, 0xF7D9F1, 0xD8F5DF, 0xFFDCCF, 0xE4DCFF])
+        .map { native(light: $0.0, dark: $0.1) }
+    static let highlightBackgrounds: [NSColor] = zip([0xFFF3CC, 0xE7F1FF, 0xF5EAF7, 0xE8F5EB, 0xFDECE6, 0xEFEDFC],
+                                                   [0x554A33, 0x334B63, 0x54405A, 0x395343, 0x5C4239, 0x4A4262])
         .map { native(light: $0.0, dark: $0.1) }
 
     static func level(_ value: String) -> Color {
@@ -89,6 +97,24 @@ struct LogSummary: Decodable {
     let query_ms: Int
     let reset_bookmarks: Bool
     let format: String
+
+    func timelineInterval(for index: Int) -> DateInterval? {
+        guard bins.indices.contains(index), let from, let to, to >= from else { return nil }
+        let width = Double(to - from) / Double(bins.count)
+        let start = from + Int64(Double(index) * width)
+        let end = index == bins.count - 1 ? to : from + Int64(Double(index + 1) * width)
+        return DateInterval(start: Date(milliseconds: start), end: Date(milliseconds: end))
+    }
+
+    func isTimelineBinSelected(_ index: Int, selection: DateInterval?) -> Bool {
+        guard let selection, let interval = timelineInterval(for: index) else { return false }
+        if selection.duration == 0 {
+            guard let from, let to, selection.start >= Date(milliseconds: from), selection.start <= Date(milliseconds: to) else { return false }
+            let bin = to == from ? 0 : min(bins.count - 1, max(0, Int(Double(selection.start.milliseconds - from) / Double(to - from) * Double(bins.count))))
+            return index == bin
+        }
+        return (interval.intersection(with: selection)?.duration ?? 0) > 0
+    }
 }
 
 struct TextHighlight: Decodable, Equatable {
@@ -98,11 +124,12 @@ struct TextHighlight: Decodable, Equatable {
 }
 
 struct HighlightPreview: Decodable, Identifiable {
+    let rule: Int
     let line: UInt64
     let start: Int
     let text: String
     let highlights: [TextHighlight]
-    var id: String { "\(line):\(start)" }
+    var id: String { "\(rule):\(line):\(start)" }
 }
 
 struct LogRow: Decodable, Identifiable {
@@ -163,6 +190,15 @@ enum Format {
     static let time: DateFormatter = { let value = DateFormatter(); value.dateFormat = "HH:mm:ss.SSS"; return value }()
     static let date: DateFormatter = { let value = DateFormatter(); value.dateFormat = "d MMM yyyy, HH:mm:ss"; return value }()
     static let shortDate: DateFormatter = { let value = DateFormatter(); value.dateFormat = "d MMM, HH:mm"; return value }()
+    static let timelineInterval: DateIntervalFormatter = {
+        let value = DateIntervalFormatter()
+        value.locale = .autoupdatingCurrent
+        value.timeZone = .autoupdatingCurrent
+        value.dateStyle = .medium
+        value.timeStyle = .medium
+        value.dateTemplate = "dMMMyyyyHHmmssSSSz"
+        return value
+    }()
     static let number: NumberFormatter = { let value = NumberFormatter(); value.numberStyle = .decimal; return value }()
     static func count(_ value: Int) -> String { number.string(from: NSNumber(value: value)) ?? "\(value)" }
     static func bytes(_ value: UInt64) -> String { ByteCountFormatter.string(fromByteCount: Int64(clamping: value), countStyle: .file) }
@@ -191,6 +227,7 @@ func engineError(_ pointer: UnsafeMutablePointer<CChar>?) -> EngineError {
 }
 
 final class LogIndex: @unchecked Sendable {
+    let id = UUID()
     let handle: UnsafeMutableRawPointer
     init(path: String) throws {
         var error: UnsafeMutablePointer<CChar>?
@@ -264,12 +301,33 @@ final class TextHighlighter {
     deinit { if let handle { lumen_free_highlighter(handle) } }
 }
 
+struct TimelineSnapshot {
+    let indexID: UUID
+    let config: Data
+    let summary: LogSummary
+
+    static func make(index: LogIndex, config: [String: Any], results: LogResults, previous: TimelineSnapshot?) throws -> TimelineSnapshot {
+        var context = config
+        context.removeValue(forKey: "from")
+        context.removeValue(forKey: "to")
+        // Highlight colours alone do not filter the chart or require a full-file scan.
+        if context["only_matches"] as? Bool != true { context["rules"] = [[String: Any]]() }
+        let key = try JSONSerialization.data(withJSONObject: context, options: [.sortedKeys])
+        if let previous, previous.indexID == index.id, previous.config == key { return previous }
+        let summary: LogSummary
+        if context.count == config.count { summary = results.summary }
+        else { summary = try LogResults(index: index, config: context).summary }
+        return TimelineSnapshot(indexID: index.id, config: key, summary: summary)
+    }
+}
+
 struct LogDocument: Identifiable {
     let id = UUID()
     var contentID = UUID()
     let url: URL
     var index: LogIndex
     var results: LogResults
+    var timeline: TimelineSnapshot? = nil
     var bookmarks: Set<Int> = []
     var name: String { url.lastPathComponent }
 }
@@ -339,6 +397,9 @@ final class Workspace: ObservableObject {
     }
     @Published private(set) var waitingForLiveFile = false
     @Published var inspectorVisible = true
+    @Published var timelineVisible = UserDefaults.standard.object(forKey: "timelineVisible") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(timelineVisible, forKey: "timelineVisible") }
+    }
     @Published var highlightRevealID = UUID()
     @Published var selectedPosition: Int?
     @Published var selectedRow: LogRow?
@@ -385,6 +446,11 @@ final class Workspace: ObservableObject {
     var active: LogDocument? { documents.first { $0.id == activeID } }
     var results: LogResults? { active?.results }
     var summary: LogSummary? { results?.summary }
+    var timelineSummary: LogSummary? { active?.timeline?.summary ?? summary }
+    var timelineSelection: DateInterval? {
+        guard dateEnabled, from <= to else { return nil }
+        return DateInterval(start: from, end: to)
+    }
     var activePosition: Int? { documents.firstIndex { $0.id == activeID } }
 
     init() {
@@ -483,9 +549,11 @@ final class Workspace: ObservableObject {
             DispatchQueue.main.async { if self.generation == requestedGeneration { self.busy = true } }
             do {
                 let results = try LogResults(index: document.index, config: config)
+                let timeline = try TimelineSnapshot.make(index: document.index, config: config, results: results, previous: document.timeline)
                 DispatchQueue.main.async {
                     guard self.generation == requestedGeneration, self.activeID == document.id,
                           let at = self.documents.firstIndex(where: { $0.id == document.id }) else { return }
+                    self.documents[at].timeline = timeline
                     self.documents[at].results = results
                     self.selectedPosition = nil; self.selectedRow = nil
                     self.expanded.removeAll()
@@ -510,7 +578,8 @@ final class Workspace: ObservableObject {
     }
 
     func addRule(_ text: String = "") {
-        rules.append(HighlightRule(text: text, colour: rules.count % Palette.highlights.count))
+        let colour = rules.last.map { ($0.colour + 1) % Palette.highlights.count } ?? 0
+        rules.append(HighlightRule(text: text, colour: colour))
         updateRules()
     }
 
@@ -523,9 +592,25 @@ final class Workspace: ObservableObject {
                   let end = AttributedString.Index(range.upperBound, within: attributed) else { continue }
             let colour = Syntax.highlightColour(highlight, rules: rules)
             attributed[start..<end].foregroundColor = Color(nsColor: colour)
-            attributed[start..<end].backgroundColor = Color(nsColor: colour.withAlphaComponent(0.25))
+            attributed[start..<end].backgroundColor = Color(nsColor: Syntax.highlightBackgroundColour(highlight, rules: rules))
         }
         return attributed
+    }
+
+    func linkedText(_ text: String) -> AttributedString {
+        var attributed = highlightedText(text)
+        for reference in SourceReference.find(in: text) {
+            guard let range = Range(reference.range, in: text),
+                  let start = AttributedString.Index(range.lowerBound, within: attributed),
+                  let end = AttributedString.Index(range.upperBound, within: attributed) else { continue }
+            attributed[start..<end].link = reference.location.link
+            attributed[start..<end].underlineStyle = .single
+        }
+        return attributed
+    }
+
+    func openSource(_ location: SourceLocation, relativeTo logURL: URL?) {
+        SourceOpener.open(location, relativeTo: logURL) { [weak self] message in self?.error = message }
     }
 
     func select(_ position: Int) {
@@ -606,11 +691,12 @@ final class Workspace: ObservableObject {
                 let index = try LogIndex(refreshing: document.index)
                 let firstResults = try LogResults(index: index, config: config)
                 let results: LogResults
+                var appliedConfig = config
                 if firstResults.summary.reset_bookmarks, config["bookmarks"] != nil {
-                    var updatedConfig = config
-                    updatedConfig["bookmarks"] = [Int]()
-                    results = try LogResults(index: index, config: updatedConfig)
+                    appliedConfig["bookmarks"] = [Int]()
+                    results = try LogResults(index: index, config: appliedConfig)
                 } else { results = firstResults }
+                let timeline = try TimelineSnapshot.make(index: index, config: appliedConfig, results: results, previous: document.timeline)
                 DispatchQueue.main.async {
                     guard let self else { return }
                     self.followInFlight = false
@@ -629,6 +715,7 @@ final class Workspace: ObservableObject {
                         self.documents[at].contentID = UUID()
                     }
                     if self.generation == requestedGeneration, self.activeID == document.id {
+                        self.documents[at].timeline = timeline
                         self.documents[at].results = results
                         if !automatically || results.summary.reset_bookmarks {
                             self.expanded.removeAll()
@@ -762,7 +849,7 @@ final class Workspace: ObservableObject {
                     defer { try? file.close(); try? FileManager.default.removeItem(at: temporary) }
                     for at in 0..<results.summary.visible {
                         guard let row = results.row(at, detail: true), !row.truncated else {
-                            throw EngineError(message: "An entry exceeds the 2 MB detail limit. Export was cancelled to avoid losing data.")
+                            throw EngineError(message: "An entry exceeds the 16 MiB detail limit. Export was cancelled to avoid losing data.")
                         }
                         try file.write(contentsOf: Data((row.raw + "\n").utf8))
                     }

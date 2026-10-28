@@ -109,7 +109,8 @@ struct FolderBrowser: View {
                     if !workspace.folderSearch.isEmpty {
                         Button { workspace.folderSearch = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).help("Clear the filename filter and show all log files in these folders.")
                     }
-                }.font(.system(size: 10)).padding(8).background(Palette.panel).clipShape(RoundedRectangle(cornerRadius: 5))
+                }.font(.system(size: 10)).padding(10)
+                    .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
                 ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 13) {
@@ -125,7 +126,7 @@ struct FolderBrowser: View {
                                         if !node.isDirectory { Text(Format.bytes(node.bytes)).font(.system(size: 9)).foregroundStyle(Palette.muted) }
                                     }.font(.system(size: 11)).padding(.vertical, 7).padding(.horizontal, 5)
                                         .background(node.url == workspace.active?.url ? Palette.accent.opacity(0.09) : Color.clear)
-                                        .clipShape(RoundedRectangle(cornerRadius: 4)).contentShape(Rectangle())
+                                        .clipShape(RoundedRectangle(cornerRadius: 8)).contentShape(Rectangle())
                                         .onTapGesture { if !node.isDirectory { workspace.open(node.url) } }
                                         .help(node.isDirectory ? "Expand this folder to browse its log files: \(node.url.path)" : "Open \(node.url.lastPathComponent) in Lumen (\(Format.bytes(node.bytes))).\n\(node.url.path)").id(node.url)
                                 }
@@ -159,7 +160,7 @@ struct FolderBrowser: View {
                 }
             } else {
                 Button(action: workspace.chooseFolder) { Label("Browse a folder of logs", systemImage: "folder") }
-                    .font(.system(size: 11)).buttonStyle(.plain).foregroundStyle(Palette.muted).padding(.vertical, 7)
+                    .buttonStyle(.bordered)
             }
         }.padding(.horizontal, 16).padding(.top, 22)
     }

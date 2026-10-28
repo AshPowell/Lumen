@@ -36,7 +36,9 @@ final class EntryInspectorWindowController: NSWindowController, NSWindowDelegate
         window.contentMinSize = NSSize(width: 800, height: 500)
         window.isReleasedWhenClosed = false
         window.collectionBehavior = [.fullScreenPrimary]
-        window.backgroundColor = Palette.sidebarNS
+        window.backgroundColor = .windowBackgroundColor
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
         window.contentView = NSHostingView(rootView: EntryInspectorWindow(workspace: workspace, inspection: inspection))
         super.init(window: window)
         window.delegate = self
@@ -72,20 +74,20 @@ private struct EntryInspectorWindow: View {
                 Spacer()
                 IconButton(symbol: "textformat.size.smaller", help: "Make log and inspector text smaller. Current size: \(Int(workspace.fontSize)) points.") { workspace.fontSize = max(11, workspace.fontSize - 1) }
                 IconButton(symbol: "textformat.size.larger", help: "Make log and inspector text larger. Current size: \(Int(workspace.fontSize)) points.") { workspace.fontSize = min(19, workspace.fontSize + 1) }
-            }.padding(.horizontal, 20).padding(.vertical, 14)
+            }.padding(.horizontal, 20).padding(.vertical, 14).background(.bar)
             EntryDetail(workspace: workspace, row: inspection.row, inspection: inspection)
             HStack {
                 Text("This entry stays open while you browse the log.")
                 Spacer()
                 Text("⌘W to close")
-            }.font(.system(size: 10)).foregroundStyle(Palette.muted).padding(.horizontal, 20).padding(.vertical, 10)
+            }.font(.system(size: 10)).foregroundStyle(Palette.muted).padding(.horizontal, 20).padding(.vertical, 10).background(.bar)
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Palette.sidebar).foregroundStyle(Palette.text)
+            .background(Palette.readingBackground).foregroundStyle(Palette.text).tint(Palette.accent)
             .preferredColorScheme(workspace.appearance.colourScheme)
             .overlay(alignment: .bottom) {
                 if let toast = workspace.toast {
-                    Text(toast).font(.system(size: 12)).padding(12).background(Palette.panel)
-                        .clipShape(Capsule()).padding(.bottom, 35).shadow(radius: 8)
+                    Text(toast).font(.system(size: 12)).padding(.horizontal, 18).padding(.vertical, 12)
+                        .glassEffect().padding(.bottom, 35)
                 }
             }
     }
@@ -105,7 +107,7 @@ struct Inspector: View {
                         .font(.system(size: 12)).foregroundStyle(Palette.muted)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-        }.background(Palette.sidebar).overlay(alignment: .top) { Rectangle().fill(Palette.border).frame(height: 1) }
+        }.tint(Palette.accent).background(Palette.readingBackground).overlay(alignment: .top) { Rectangle().fill(Palette.border).frame(height: 1) }
     }
 }
 
@@ -118,22 +120,26 @@ private struct EntryDetail: View {
     @InspectorState private var applicationOnly = true
     @InspectorState private var pretty = true
     @InspectorState private var messageOnly = true
+    @InspectorState private var entryContent: MessageContent?
+    @InspectorState private var decodedContent: MessageContent?
+    @InspectorState private var highlightRule: Int?
 
     init(workspace: Workspace, row: LogRow, inspection: EntryInspection? = nil) {
         self.workspace = workspace
         self.row = row
         self.inspection = inspection
         let initial = row.preferredExceptionIndex
+        _tab = InspectorState(initialValue: row.bytes > 262_144 && row.exceptions.isEmpty && row.match_previews.isEmpty ? "Message" : "Overview")
         _chain = InspectorState(initialValue: initial)
         _applicationOnly = InspectorState(initialValue: row.exceptions.indices.contains(initial) && row.exceptions[initial].hasProjectFrames)
     }
 
-    private var entryContent: MessageContent { MessageContent.read(row.raw) }
-
-    private var content: MessageContent {
-        if messageOnly, let message = entryContent.decodedMessage { return MessageContent.read(message) }
+    private var content: MessageContent? {
+        if messageOnly, let decodedContent { return decodedContent }
         return entryContent
     }
+
+    private var messagePreview: String { String(row.message.prefix(4096)) }
 
     private var exception: LogException? { row.exceptions.indices.contains(chain) ? row.exceptions[chain] : nil }
     private var sourceDocument: LogDocument? {
@@ -180,9 +186,9 @@ private struct EntryDetail: View {
             case "Message":
                 VStack(spacing: 0) {
                     HStack {
-                        Text(content.payloads.isEmpty ? "Message text" : "\(content.languages) detected · \(content.payloads.count) \(content.payloads.count == 1 ? "block" : "blocks")")
+                        Text(content.map { $0.payloads.isEmpty ? "Message text" : "\($0.languages) detected · \($0.payloads.count) \($0.payloads.count == 1 ? "block" : "blocks")" } ?? "Preparing message…")
                             .font(.system(size: 11)).foregroundStyle(Palette.muted)
-                        if entryContent.decodedMessage != nil {
+                        if entryContent?.decodedMessage != nil {
                             Picker("Content", selection: $messageOnly) {
                                 Text("Message field").tag(true)
                                 Text("Whole entry").tag(false)
@@ -193,10 +199,14 @@ private struct EntryDetail: View {
                         Toggle("Format JSON / XML", isOn: $pretty).toggleStyle(.checkbox).font(.system(size: 11))
                             .help("Indent recognised JSON and XML blocks, keeping the surrounding text. Turn off to see the message with its original spacing. Copy Entry and Raw always use the original log text.")
                     }.padding(.horizontal, 20).padding(.top, 11)
-                    DetailText(row: row, rules: workspace.rules, pretty: pretty, contentOverride: content.source, fontSize: workspace.fontSize, appearanceToken: workspace.appearance.rawValue, results: workspace.results, highlighter: workspace.textHighlighter)
+                    if let content {
+                        DetailText(row: row, rules: workspace.rules, pretty: pretty, contentOverride: content.source, fontSize: workspace.fontSize, appearanceToken: workspace.appearance.rawValue, initialHighlightRule: highlightRule, openSource: openSource)
+                    } else {
+                        ProgressView("Preparing message…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 }
             case "Context":
-                DetailText(row: row, rules: workspace.rules, pretty: false, contentOverride: row.context_json ?? "No structured context was found in this entry.", fontSize: workspace.fontSize, appearanceToken: workspace.appearance.rawValue, results: workspace.results, highlighter: workspace.textHighlighter)
+                DetailText(row: row, rules: workspace.rules, pretty: false, contentOverride: row.context_json ?? "No structured context was found in this entry.", fontSize: workspace.fontSize, appearanceToken: workspace.appearance.rawValue, openSource: openSource)
             case "Raw":
                 VStack(spacing: 0) {
                     HStack {
@@ -204,15 +214,35 @@ private struct EntryDetail: View {
                         Spacer()
                         Text("Original text").font(.system(size: 10)).foregroundStyle(Palette.muted)
                     }.padding(.horizontal, 20).padding(.top, 11)
-                    DetailText(row: row, rules: workspace.rules, pretty: false, fontSize: workspace.fontSize, appearanceToken: workspace.appearance.rawValue, results: workspace.results, highlighter: workspace.textHighlighter)
+                    DetailText(row: row, rules: workspace.rules, pretty: false, fontSize: workspace.fontSize, appearanceToken: workspace.appearance.rawValue, openSource: openSource)
                 }
             default: overview
             }
             if row.truncated {
-                Text("The raw view shows the first 2 MB. Highlight excerpts can include matches beyond that limit.")
+                Text("The raw view shows the first 16 MiB. Highlight excerpts can include matches beyond that limit.")
                     .font(.system(size: 11)).foregroundStyle(Palette.level("WARN")).padding(12)
             }
-        }.foregroundStyle(Palette.text)
+        }.foregroundStyle(Palette.readingText).background(Palette.readingBackground)
+            .environment(\.openURL, OpenURLAction { url in
+                guard let location = SourceLocation(link: url) else { return .systemAction }
+                openSource(location)
+                return .handled
+            })
+            .task(id: row.raw) {
+                let raw = row.raw
+                let prepared = await Task.detached(priority: .userInitiated) {
+                    let entry = MessageContent.read(raw)
+                    let decoded = entry.decodedMessage.map { MessageContent.read($0) }
+                    return (entry, decoded)
+                }.value
+                guard !Task.isCancelled else { return }
+                entryContent = prepared.0
+                decodedContent = prepared.1
+            }
+    }
+
+    private func openSource(_ location: SourceLocation) {
+        workspace.openSource(location, relativeTo: inspection?.url ?? workspace.active?.url)
     }
 
     private var overview: some View {
@@ -223,18 +253,29 @@ private struct EntryDetail: View {
                     ForEach(row.match_previews) { preview in
                         VStack(alignment: .leading, spacing: 5) {
                             Text("Line \(preview.line)").font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.muted)
-                            Text(workspace.highlightedText(preview.text))
+                            Text(workspace.linkedText(preview.text))
                                 .font(.system(size: workspace.fontSize, design: .monospaced)).lineSpacing(4).textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                        }.padding(10).background(Palette.panel.opacity(0.6)).clipShape(RoundedRectangle(cornerRadius: 5))
+                            Button("Jump to highlight") {
+                                highlightRule = preview.rule
+                                pretty = true
+                                messageOnly = false
+                                tab = "Message"
+                            }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Palette.accent)
+                                .help("Show this term in the complete formatted message.")
+                        }.padding(10).background(Palette.readingPanel).clipShape(RoundedRectangle(cornerRadius: 5))
                     }
                     Text("Matching excerpts from the complete entry, including collapsed text.")
                         .font(.system(size: 10)).foregroundStyle(Palette.muted)
                     Divider().padding(.vertical, 2)
                 }
-                Text(workspace.highlightedText(row.message)).font(.system(size: workspace.fontSize + 2, weight: .medium)).lineSpacing(5)
+                Text(workspace.linkedText(messagePreview)).font(.system(size: workspace.fontSize + 2, weight: .medium)).lineSpacing(5)
                     .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                if !content.payloads.isEmpty {
+                if messagePreview != row.message {
+                    Button("Read the complete message") { tab = "Message" }
+                        .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Palette.accent)
+                }
+                if let content, !content.payloads.isEmpty {
                     HStack {
                         Label("\(content.languages) detected", systemImage: "chevron.left.forwardslash.chevron.right")
                             .font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.muted)
@@ -252,7 +293,7 @@ private struct EntryDetail: View {
                                 Button("Read complete block") { pretty = true; tab = "Message" }
                                     .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Palette.accent)
                             }
-                        }.padding(12).background(Palette.panel.opacity(0.6)).clipShape(RoundedRectangle(cornerRadius: 5))
+                        }.padding(12).background(Palette.readingPanel).clipShape(RoundedRectangle(cornerRadius: 5))
                     }
                     if content.payloads.count > 2 {
                         Button("Show all \(content.payloads.count) blocks") { pretty = true; tab = "Message" }
@@ -263,8 +304,8 @@ private struct EntryDetail: View {
                     Text(workspace.highlightedText(first.class_name)).font(.system(size: workspace.fontSize - 1, design: .monospaced))
                         .foregroundStyle(Palette.level(row.level)).textSelection(.enabled)
                     if let location = first.location {
-                        Label { Text(workspace.highlightedText(location)) } icon: { Image(systemName: "doc.text") }.font(.system(size: workspace.fontSize - 1, design: .monospaced))
-                            .foregroundStyle(Palette.muted).textSelection(.enabled)
+                        Label { Text(workspace.linkedText(location)) } icon: { Image(systemName: "doc.text") }.font(.system(size: workspace.fontSize - 1, design: .monospaced))
+                            .foregroundStyle(Palette.readingText).textSelection(.enabled)
                     }
                     if row.exceptions.count > 1 {
                         Button {
@@ -285,7 +326,7 @@ private struct EntryDetail: View {
                         StackFrameView(frame: frame, workspace: workspace)
                     }
                 } else if !row.preview.isEmpty {
-                    Text(workspace.highlightedText(row.preview)).font(.system(size: workspace.fontSize, design: .monospaced)).lineSpacing(5).textSelection(.enabled)
+                    Text(workspace.linkedText(String(row.preview.prefix(4096)))).font(.system(size: workspace.fontSize, design: .monospaced)).lineSpacing(5).textSelection(.enabled)
                     Button("Read the complete entry") { tab = "Raw" }.buttonStyle(.plain).foregroundStyle(Palette.accent).font(.system(size: 12))
                 }
                 if let context = row.context_json, context != "{}" {
@@ -297,7 +338,9 @@ private struct EntryDetail: View {
     }
 
     private func syntaxText(_ text: String) -> AttributedString {
-        AttributedString(Syntax.attributed(text, highlights: workspace.textHighlighter.highlights(in: text), rules: workspace.rules, fontSize: workspace.fontSize - 1))
+        let attributed = NSMutableAttributedString(attributedString: Syntax.attributed(text, highlights: workspace.textHighlighter.highlights(in: text), rules: workspace.rules, fontSize: workspace.fontSize - 1, textColour: Palette.readingTextNS))
+        SourceReference.addLinks(to: attributed, references: SourceReference.find(in: text))
+        return AttributedString(attributed)
     }
 
     private var stackTrace: some View {
@@ -323,12 +366,12 @@ private struct EntryDetail: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 9) {
                     if let exception {
-                        Text(workspace.highlightedText(exception.message)).font(.system(size: workspace.fontSize, weight: .medium)).lineSpacing(4).textSelection(.enabled).padding(.bottom, 7)
+                        Text(workspace.linkedText(exception.message)).font(.system(size: workspace.fontSize, weight: .medium)).lineSpacing(4).textSelection(.enabled).padding(.bottom, 7)
                     }
                     ForEach(shownFrames) { frame in StackFrameView(frame: frame, workspace: workspace) }
                     if exception == nil {
                         Text("Open Raw to read the complete entry.").font(.system(size: 12)).foregroundStyle(Palette.muted)
-                        Button("Open Raw") { tab = "Raw" }.buttonStyle(LumenButtonStyle())
+                        Button("Open Raw") { tab = "Raw" }.buttonStyle(.bordered)
                     }
                 }.padding(.horizontal, 20).padding(.bottom, 20)
             }
@@ -344,11 +387,19 @@ private struct StackFrameView: View {
         HStack(alignment: .top, spacing: 12) {
             Text("#\(frame.number)").font(.system(size: fontSize - 1, design: .monospaced)).foregroundStyle(Palette.muted).frame(width: 34, alignment: .trailing)
             VStack(alignment: .leading, spacing: 6) {
-                Text(workspace.highlightedText(frame.shortFile + (frame.line.map { ":\($0)" } ?? "")))
-                    .font(.system(size: fontSize, weight: .medium, design: .monospaced)).foregroundStyle(frame.application ? Palette.accent : Palette.text)
-                Text(workspace.highlightedText(frame.call)).font(.system(size: fontSize - 1, design: .monospaced)).foregroundStyle(Palette.muted).lineSpacing(3)
+                if let line = frame.line, !frame.file.isEmpty {
+                    let location = SourceLocation(path: frame.file, line: line)
+                    Link(destination: location.link) {
+                        Text(workspace.highlightedText(frame.shortFile + ":\(line)"))
+                            .underline().font(.system(size: fontSize, weight: .medium, design: .monospaced))
+                    }.foregroundStyle(Palette.accent).help("Open \(frame.file):\(line) in VS Code")
+                } else {
+                    Text(workspace.highlightedText(frame.shortFile))
+                        .font(.system(size: fontSize, weight: .medium, design: .monospaced)).foregroundStyle(frame.application ? Palette.accent : Palette.readingText)
+                }
+                Text(workspace.highlightedText(frame.call)).font(.system(size: fontSize - 1, design: .monospaced)).foregroundStyle(Palette.readingText).lineSpacing(3)
             }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-        }.padding(12).background(frame.application ? Palette.accent.opacity(0.055) : Palette.shade.opacity(0.025))
+        }.padding(12).background(frame.application ? Palette.accent.opacity(0.04) : Palette.readingPanel)
             .clipShape(RoundedRectangle(cornerRadius: 6)).help(frame.file)
     }
 }
