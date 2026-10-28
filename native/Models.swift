@@ -104,6 +104,8 @@ struct MinimapSample: Decodable {
 struct LogSummary: Decodable {
     let path: String
     let bytes: UInt64
+    let source_bytes: UInt64
+    let gzip: Bool
     let total: Int
     let lines: UInt64
     let visible: Int
@@ -163,6 +165,7 @@ struct LogRow: Decodable, Identifiable {
     let message: String
     let message_body: String?
     let raw: String
+    let export_header: String?
     let preview: String
     let bytes: UInt64
     let truncated: Bool
@@ -293,6 +296,28 @@ final class LogResults: @unchecked Sendable {
             cache[position] = row
         }
         return row
+    }
+
+    func forEachRawEntry(in positions: IndexSet? = nil, includingFormatHeaders: Bool = false, _ body: (String) throws -> Void) throws {
+        let rows = positions.map { AnySequence($0) } ?? AnySequence(0..<summary.visible)
+        var previousHeader: String?
+        for position in rows {
+            guard let row = row(position, detail: true) else {
+                throw EngineError(message: "A selected entry could not be read. The operation was cancelled.")
+            }
+            guard !row.truncated else {
+                throw EngineError(message: "An entry exceeds the 16 MiB detail limit. The operation was cancelled to avoid losing data.")
+            }
+            if includingFormatHeaders {
+                if let header = row.export_header, header != previousHeader {
+                    try body(header)
+                    previousHeader = header
+                } else if row.raw.hasPrefix("#Fields:") {
+                    previousHeader = row.raw
+                }
+            }
+            try body(row.raw)
+        }
     }
 
     func highlights(in text: String) -> [TextHighlight] {
@@ -437,6 +462,7 @@ final class Workspace: ObservableObject {
     }
     @Published var highlightRevealID = UUID()
     @Published var selectedPosition: Int?
+    @Published private(set) var selectedPositions = IndexSet()
     @Published var selectedRow: LogRow?
     @Published var expanded: Set<Int> = []
     @Published var busy = false
@@ -552,7 +578,7 @@ final class Workspace: ObservableObject {
 
     func activate(_ id: UUID) {
         activeID = id
-        selectedPosition = nil; selectedRow = nil; expanded.removeAll()
+        clearSelection(); expanded.removeAll()
         if let minimum = summary?.from { from = Date(milliseconds: minimum) }
         if let maximum = summary?.to { to = Date(milliseconds: maximum) }
         revision = UUID()
@@ -566,7 +592,7 @@ final class Workspace: ObservableObject {
         if activeID == id {
             generation += 1; pendingQuery?.cancel(); busy = false
             activeID = nil
-            selectedRow = nil; selectedPosition = nil
+            clearSelection()
             if let document = documents.last { activate(document.id) }
             else { configureLiveUpdates() }
         }
@@ -590,7 +616,7 @@ final class Workspace: ObservableObject {
                           let at = self.documents.firstIndex(where: { $0.id == document.id }) else { return }
                     self.documents[at].timeline = timeline
                     self.documents[at].results = results
-                    self.selectedPosition = nil; self.selectedRow = nil
+                    self.clearSelection()
                     self.expanded.removeAll()
                     self.revision = UUID(); self.busy = false; self.error = nil
                     if self.follow && self.autoScroll { self.scrollToLatest() }
@@ -649,8 +675,22 @@ final class Workspace: ObservableObject {
     }
 
     func select(_ position: Int) {
-        selectedPosition = position
-        selectedRow = results?.row(position, detail: true)
+        select(IndexSet(integer: position), primary: position)
+    }
+
+    func select(_ positions: IndexSet, primary: Int? = nil) {
+        let valid = positions.intersection(IndexSet(integersIn: 0..<(summary?.visible ?? 0)))
+        let focus = primary.flatMap { valid.contains($0) ? $0 : nil }
+            ?? selectedPosition.flatMap { valid.contains($0) ? $0 : nil } ?? valid.first
+        selectedPositions = valid
+        selectedPosition = focus
+        selectedRow = focus.flatMap { results?.row($0, detail: true) }
+    }
+
+    func clearSelection() {
+        selectedPositions = IndexSet()
+        selectedPosition = nil
+        selectedRow = nil
     }
 
     func showEntryDetails(_ position: Int) {
@@ -757,9 +797,11 @@ final class Workspace: ObservableObject {
                         } else { self.expanded = self.expanded.filter { $0 < results.summary.visible } }
                         self.revision = UUID(); self.busy = false; self.error = nil
                         if self.follow && self.autoScroll { self.scrollToLatest() }
-                        if !results.summary.reset_bookmarks, let position = self.selectedPosition, position < results.summary.visible,
-                           results.row(position)?.id == self.selectedRow?.id { self.select(position) }
-                        else { self.selectedPosition = nil; self.selectedRow = nil }
+                        // Append-only refreshes retain entry IDs and visible positions.
+                        // A rebuild clears the entire selection so it cannot target new content.
+                        if !results.summary.reset_bookmarks {
+                            self.select(self.selectedPositions, primary: self.selectedPosition)
+                        } else { self.clearSelection() }
                         self.pollFile()
                     } else if self.activeID == document.id { self.scheduleQuery() }
                 }
@@ -841,11 +883,34 @@ final class Workspace: ObservableObject {
     }
 
     func copySelected() {
-        guard let row = selectedRow else { return }
-        copyEntry(row)
+        guard let results, !selectedPositions.isEmpty else { return }
+        let positions = selectedPositions
+        busy = true
+        worker.async { [weak self] in
+            do {
+                var text = ""
+                var first = true
+                try results.forEachRawEntry(in: positions) { raw in
+                    if first { first = false } else { text += "\n" }
+                    text += raw
+                }
+                DispatchQueue.main.async {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                    self?.busy = false
+                    self?.showToast(positions.count == 1 ? "Entry copied" : "\(Format.count(positions.count)) entries copied")
+                }
+            } catch {
+                DispatchQueue.main.async { self?.busy = false; self?.error = error.localizedDescription }
+            }
+        }
     }
 
     func copyEntry(_ row: LogRow) {
+        guard !row.truncated else {
+            error = "This entry exceeds the 16 MiB detail limit. Copy was cancelled to avoid losing data."
+            return
+        }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(row.raw, forType: .string)
         showToast("Entry copied")
@@ -865,12 +930,23 @@ final class Workspace: ObservableObject {
     }
 
     func exportVisible() {
+        exportEntries(name: "filtered.log", message: "Filtered log exported")
+    }
+
+    func exportSelected() {
+        guard !selectedPositions.isEmpty else { return }
+        exportEntries(positions: selectedPositions, name: "selected.log", message: "Selected entries exported")
+    }
+
+    private func exportEntries(positions: IndexSet? = nil, name: String, message: String) {
         guard let results else { return }
+        let sourceURL = active?.url.resolvingSymlinksInPath()
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = "filtered.log"
+        panel.nameFieldStringValue = name
         panel.begin { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
-            guard self?.documents.contains(where: { $0.url.resolvingSymlinksInPath() == url.resolvingSymlinksInPath() }) != true else {
+            guard url.resolvingSymlinksInPath() != sourceURL,
+                  self?.documents.contains(where: { $0.url.resolvingSymlinksInPath() == url.resolvingSymlinksInPath() }) != true else {
                 self?.error = "Choose a different export file so the source log stays intact."
                 return
             }
@@ -882,17 +958,14 @@ final class Workspace: ObservableObject {
                     FileManager.default.createFile(atPath: temporary.path, contents: nil)
                     let file = try FileHandle(forWritingTo: temporary)
                     defer { try? file.close(); try? FileManager.default.removeItem(at: temporary) }
-                    for at in 0..<results.summary.visible {
-                        guard let row = results.row(at, detail: true), !row.truncated else {
-                            throw EngineError(message: "An entry exceeds the 16 MiB detail limit. Export was cancelled to avoid losing data.")
-                        }
-                        try file.write(contentsOf: Data((row.raw + "\n").utf8))
+                    try results.forEachRawEntry(in: positions, includingFormatHeaders: true) { raw in
+                        try file.write(contentsOf: Data((raw + "\n").utf8))
                     }
                     try file.close()
                     if FileManager.default.fileExists(atPath: url.path) {
                         _ = try FileManager.default.replaceItemAt(url, withItemAt: temporary)
                     } else { try FileManager.default.moveItem(at: temporary, to: url) }
-                    DispatchQueue.main.async { self?.busy = false; self?.showToast("Filtered log exported") }
+                    DispatchQueue.main.async { self?.busy = false; self?.showToast(message) }
                 } catch {
                     DispatchQueue.main.async { self?.busy = false; self?.error = error.localizedDescription }
                 }

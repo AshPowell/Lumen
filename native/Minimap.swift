@@ -91,7 +91,7 @@ final class LogMinimap: NSView {
     private var results: LogResults?
     private var colours: [Int] = []
     private var samples: [MinimapSample] = []
-    private var image: CGLayer?
+    private var image: NSImage?
     private var imageSize = NSSize.zero
     private var selection: Int?
     private var scrollTop: CGFloat = 0
@@ -202,19 +202,13 @@ final class LogMinimap: NSView {
         requestSamples()
         if image == nil || imageSize != bounds.size {
             imageSize = bounds.size
-            // Give the cache the destination colour space so AppKit does not
-            // alter highlight fills when compositing the miniature image.
-            if let destination = NSGraphicsContext.current?.cgContext,
-               let cached = CGLayer(destination, size: bounds.size, auxiliaryInfo: nil),
-               let context = cached.context {
-                NSGraphicsContext.saveGraphicsState()
-                NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
-                drawOverview()
-                NSGraphicsContext.restoreGraphicsState()
-                image = cached
-            }
+            let cached = NSImage(size: bounds.size)
+            cached.lockFocusFlipped(true)
+            drawOverview()
+            cached.unlockFocus()
+            image = cached
         }
-        if let image { NSGraphicsContext.current?.cgContext.draw(image, in: bounds) }
+        image?.draw(in: bounds)
         guard rows.count > 0 else { return }
         let slider = NSBezierPath(roundedRect: sliderRect.insetBy(dx: 0.5, dy: 0.5), xRadius: 2, yRadius: 2)
         Palette.textNS.withAlphaComponent(dragging ? 0.7 : 0.4).setStroke()
@@ -235,6 +229,11 @@ final class LogMinimap: NSView {
         let textWidth = max(1, bounds.width - 25)
         let searchColour = Palette.highlights[0]
         let searchBackground = Palette.highlightBackgrounds[0]
+        // Fractional row edges must not leave translucent seams between fills
+        // of the same colour, or the minimap looks paler than the log.
+        let context = NSGraphicsContext.current?.cgContext
+        context?.saveGState()
+        context?.setShouldAntialias(false)
         // Merge bins to screen rows so drawing cost stays bounded. Unlike text
         // samples, marker buckets include every matching displayed entry.
         for (index, bin) in bins.enumerated() where bin.search || bin.highlights != 0 {
@@ -262,6 +261,7 @@ final class LogMinimap: NSView {
                 NSRect(x: bounds.width - 21 + CGFloat(colour) * 2.5, y: top, width: 2, height: height).fill()
             }
         }
+        context?.restoreGState()
         let font = NSFont.monospacedSystemFont(ofSize: 2.2, weight: .regular)
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byClipping

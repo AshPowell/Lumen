@@ -111,24 +111,33 @@ struct Sidebar: View {
                     ScrollView {
                         VStack(spacing: 4) {
                             ForEach(workspace.documents) { document in
-                                HStack(spacing: 10) {
-                                    Image(systemName: "doc.text").font(.system(size: 14)).foregroundStyle(workspace.activeID == document.id ? Palette.accent : .secondary)
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(document.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
-                                        Text("\(Format.bytes(document.results.summary.bytes)) · \(Format.count(document.results.summary.total)) entries")
-                                            .font(.system(size: 9)).foregroundStyle(.secondary)
+                                HStack(spacing: 0) {
+                                    Button { workspace.activate(document.id) } label: {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: "doc.text").font(.system(size: 14)).foregroundStyle(workspace.activeID == document.id ? Palette.accent : .secondary)
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                Text(document.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                                                Text("\(Format.bytes(document.results.summary.bytes)) · \(Format.count(document.results.summary.total)) entries")
+                                                    .font(.system(size: 9)).foregroundStyle(.secondary)
+                                            }
+                                            Spacer(minLength: 0)
+                                        }.padding(.leading, 12).padding(.vertical, 11)
+                                            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                                    }.buttonStyle(.plain).accessibilityLabel("Show \(document.name)")
+                                    Button { workspace.close(document.id) } label: {
+                                        Image(systemName: "xmark").font(.system(size: 10))
+                                            .frame(width: 32, height: 32).contentShape(Rectangle())
                                     }
-                                    Spacer(minLength: 0)
-                                    Button { workspace.close(document.id) } label: { Image(systemName: "xmark").font(.system(size: 8)) }
                                         .buttonStyle(.plain).foregroundStyle(.secondary).help("Close \(document.name) in Lumen. The file stays on disk; ⌘W closes the active log.")
+                                        .accessibilityLabel("Close \(document.name)")
                                 }
-                                .padding(.horizontal, 12).padding(.vertical, 11)
+                                .padding(.trailing, 6)
                                 .background(workspace.activeID == document.id ? Palette.accent.opacity(0.07) : .clear)
                                 .clipShape(RoundedRectangle(cornerRadius: 12))
                                 .overlay(alignment: .leading) {
                                     if workspace.activeID == document.id { Capsule().fill(Palette.accent).frame(width: 2, height: 23) }
                                 }
-                                .contentShape(Rectangle()).onTapGesture { workspace.activate(document.id) }
+                                .contentShape(Rectangle())
                                 .contextMenu {
                                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([document.url]) }
                                     Button("Copy path") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(document.url.path, forType: .string) }
@@ -147,7 +156,7 @@ struct Sidebar: View {
                     HStack {
                         Text("HIGHLIGHTS").font(.system(size: 9, weight: .semibold)).tracking(1.4)
                         Spacer()
-                        Button { workspace.addRule() } label: { Label("Add term", systemImage: "plus").font(.system(size: 10, weight: .medium)) }
+                        Button { workspace.addRule() } label: { Label("Add term", systemImage: "plus").font(.system(size: 10, weight: .medium)).frame(minHeight: 28).contentShape(Rectangle()) }
                             .buttonStyle(.plain).help("Add another word or phrase to highlight in its own colour (⇧⌘H). Repeat for as many terms as you need.")
                     }.foregroundStyle(.secondary).padding(.horizontal, 21).padding(.top, 25).padding(.bottom, 14)
 
@@ -223,7 +232,8 @@ struct RuleEditor: View {
                 Button { rule.enabled.toggle(); onChange() } label: {
                     Image(systemName: rule.enabled ? "checkmark.square.fill" : "square")
                         .font(.system(size: 14)).foregroundStyle(rule.enabled ? colour : Palette.muted)
-                }.buttonStyle(.plain).frame(width: 18, height: 18)
+                        .frame(width: 24, height: 28).contentShape(Rectangle())
+                }.buttonStyle(.plain)
                     .help(rule.enabled ? "Disable this term temporarily. Its colour and text are kept." : "Enable this term to highlight its matches again.")
                     .accessibilityLabel(rule.enabled ? "Disable highlight term" : "Enable highlight term")
                 TextField("Word or phrase…", text: $rule.text)
@@ -231,17 +241,18 @@ struct RuleEditor: View {
                     .focused($editing).onAppear { if rule.text.isEmpty { editing = true } }
                     .onChange(of: rule.text) { onChange() }
                     .help("Enter one word or phrase for this colour. Spaces match the complete phrase. Use Add term for another colour.")
-                Button(action: remove) { Image(systemName: "xmark").font(.system(size: 8)) }
+                Button(action: remove) { Image(systemName: "xmark").font(.system(size: 8)).frame(width: 28, height: 28).contentShape(Rectangle()) }
                     .buttonStyle(.plain).foregroundStyle(Palette.muted).help("Remove this highlight term and its colour from the log.")
+                    .accessibilityLabel("Remove highlight term")
             }
             HStack(spacing: 5) {
                 Button { rule.regex.toggle(); onChange() } label: {
-                    Text("Regex").font(.system(size: 9, weight: .medium)).frame(width: 38, height: 22)
+                    Text("Regex").font(.system(size: 9, weight: .medium)).frame(width: 38, height: 22).contentShape(Rectangle())
                 }.buttonStyle(.plain).foregroundStyle(rule.regex ? colour : Palette.muted)
                     .background(rule.regex ? colour.opacity(0.13) : Palette.shade.opacity(0.025)).clipShape(RoundedRectangle(cornerRadius: 3))
                     .help(rule.regex ? "Regular expressions are on for this term. timeout|refused matches either word. Click to match the text literally." : "Treat this term as a regular expression, for example timeout|refused to match either word in the same colour.")
                 Button { rule.caseSensitive.toggle(); onChange() } label: {
-                    Text("Case").font(.system(size: 9, weight: .medium)).frame(width: 33, height: 22)
+                    Text("Case").font(.system(size: 9, weight: .medium)).frame(width: 33, height: 22).contentShape(Rectangle())
                 }.buttonStyle(.plain).foregroundStyle(rule.caseSensitive ? colour : Palette.muted)
                     .background(rule.caseSensitive ? colour.opacity(0.13) : Palette.shade.opacity(0.025)).clipShape(RoundedRectangle(cornerRadius: 3))
                     .help(rule.caseSensitive ? "Case-sensitive matching is on: Error and error differ. Click to ignore capitals." : "Matching ignores capitals. Click to require the same upper- and lower-case letters.")
@@ -444,8 +455,9 @@ struct LogWorkspace: View {
                             .onSubmit { workspace.jumpMatch() }
                             .help("Filter entries by their text, including stack traces (⌘F). Add independent coloured terms in the Highlights sidebar; clearing this search keeps those highlights.")
                         if !workspace.search.isEmpty {
-                            Button { workspace.search = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 11)) }
+                            Button { workspace.search = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 11)).frame(width: 24, height: 24).contentShape(Rectangle()) }
                                 .buttonStyle(.plain).foregroundStyle(Palette.muted).help("Clear the main search filter. Your sidebar highlight terms are kept.")
+                                .accessibilityLabel("Clear search")
                         }
                         searchToggle(".*", active: workspace.searchRegex) { workspace.searchRegex.toggle(); workspace.scheduleQuery() }
                         searchToggle("Aa", active: workspace.searchCaseSensitive) { workspace.searchCaseSensitive.toggle(); workspace.scheduleQuery() }
@@ -505,7 +517,7 @@ struct LogWorkspace: View {
     }
 
     private func searchToggle(_ text: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Text(text == ".*" ? "Regex" : "Case").font(.system(size: 10, weight: .medium)).frame(width: 40, height: 23) }
+        Button(action: action) { Text(text == ".*" ? "Regex" : "Case").font(.system(size: 10, weight: .medium)).frame(width: 40, height: 23).contentShape(Rectangle()) }
             .buttonStyle(.plain).foregroundStyle(active ? Palette.accent : Palette.muted)
             .background(active ? Palette.accent.opacity(0.1) : .clear).clipShape(RoundedRectangle(cornerRadius: 3))
             .help(text == ".*" ? (active ? "Regex search is on. Patterns such as timeout|refused match either word. Click for literal-text search." : "Enable regular expressions for this search, for example timeout|refused to match either word.") : (active ? "Case-sensitive search is on: Error and error differ. Click to ignore capitals." : "Search currently ignores capitals. Click to require the same upper- and lower-case letters."))
@@ -530,6 +542,7 @@ struct LogWorkspace: View {
                 .foregroundStyle(selected ? colour : Palette.muted)
                 .background(selected ? colour.opacity(0.08) : .clear).clipShape(Capsule())
                 .overlay(Capsule().strokeBorder(selected ? colour.opacity(0.2) : Palette.border))
+                .contentShape(Capsule())
         }.buttonStyle(.plain).help(index == nil ? "Show all log levels, including unclassified text. Other filters stay active." : (selected ? "Remove \(level == "FATAL" ? "critical, fatal, alert and emergency entries" : level.lowercased() + " entries") from the selected level filters." : "Include \(level == "FATAL" ? "critical, fatal, alert and emergency entries" : level.lowercased() + " entries") in the selected level filters. You can select several levels."))
     }
 }
@@ -662,7 +675,7 @@ struct Welcome: View {
                             Text(URL(fileURLWithPath: path).deletingLastPathComponent().path).font(.system(size: 10)).foregroundStyle(Palette.muted).lineLimit(1).truncationMode(.middle)
                             Spacer()
                             Image(systemName: "arrow.up.left").font(.system(size: 9)).foregroundStyle(Palette.muted)
-                        }.padding(.vertical, 9)
+                        }.padding(.vertical, 9).frame(maxWidth: .infinity, minHeight: 40, alignment: .leading).contentShape(Rectangle())
                     }.buttonStyle(.plain).frame(maxWidth: 480)
                 }
             }
@@ -691,7 +704,14 @@ struct StatusBar: View {
                 Text(workspace.active == nil ? "Ready when you are" : "\(Format.count(Int(workspace.summary?.lines ?? 0))) lines indexed")
             }
             Spacer()
+            if !workspace.selectedPositions.isEmpty {
+                Text("\(Format.count(workspace.selectedPositions.count)) selected")
+            }
             if let summary = workspace.summary {
+                if summary.gzip {
+                    Text("Gzip").help("\(Format.bytes(summary.source_bytes)) compressed · \(Format.bytes(summary.bytes)) of log text. The archive is kept unchanged.")
+                    Text("·")
+                }
                 Text(summary.encoding).help("Detected text encoding. UTF-8 is preferred; files containing invalid UTF-8 bytes are read as ISO-8859-1 (Latin-1).")
                 Text("·")
                 Text("Index \(summary.index_ms) ms · Search \(summary.query_ms) ms").monospacedDigit()

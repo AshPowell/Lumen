@@ -81,6 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             else { self.mainWindow?.performClose(nil) }
         }
         add("Export Filtered Log…", key: "e", modifiers: [.command, .shift], to: file, action: workspace.exportVisible)
+        add("Export Selected Entries…", to: file, action: workspace.exportSelected)
         let edit = submenu("Edit", in: bar)
         let editActions: [(String, String, String, NSEvent.ModifierFlags)] = [
             ("Undo", "undo:", "z", .command), ("Redo", "redo:", "z", [.command, .shift]),
@@ -98,7 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("Previous Match", key: "g", modifiers: [.command, .shift], to: find) { [workspace] in workspace.jumpMatch(backwards: true) }
         find.addItem(.separator())
         add("Add Highlight", key: "h", modifiers: [.command, .shift], to: find) { [workspace] in workspace.addRule() }
-        add("Copy Entry", key: "c", modifiers: [.command, .shift], to: find) { [workspace] in
+        add("Copy Selected Entries", key: "c", modifiers: [.command, .shift], to: find) { [workspace] in
             if let inspector = NSApp.keyWindow?.windowController as? EntryInspectorWindowController { inspector.copyEntry() }
             else { workspace.copySelected() }
         }

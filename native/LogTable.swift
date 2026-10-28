@@ -290,15 +290,79 @@ private final class LogTableRow: NSTableRowView {
 
 final class NativeTable: NSTableView {
     var copyEntry: (() -> Void)?
+    var exportEntries: (() -> Void)?
+    var inspectSelectedEntry: (() -> Void)?
     var toggleExpanded: (() -> Void)?
     var browseOlderEntries: (() -> Void)?
+    var selectionFocus: Int?
+    var navigatingBackwards = false
     @objc func copy(_ sender: Any?) { copyEntry?() }
+    @objc private func exportSelection(_ sender: Any?) { exportEntries?() }
+    @objc private func inspectSelection(_ sender: Any?) { inspectSelectedEntry?() }
+
+    private func toggleControlSelection(with event: NSEvent) {
+        toggleSelection(at: row(at: convert(event.locationInWindow, from: nil)))
+    }
+
+    func toggleSelection(at position: Int) {
+        guard position >= 0, position < numberOfRows else { return }
+        browseOlderEntries?()
+        window?.makeFirstResponder(self)
+        selectionFocus = position
+        var selection = selectedRowIndexes
+        if selection.contains(position) { selection.remove(position) }
+        else { selection.insert(position) }
+        selectRowIndexes(selection, byExtendingSelection: false)
+    }
+
     override func mouseDown(with event: NSEvent) {
         // Hold the viewport before AppKit selects a row or resizes its details.
-        if row(at: convert(event.locationInWindow, from: nil)) >= 0 { browseOlderEntries?() }
+        selectionFocus = row(at: convert(event.locationInWindow, from: nil))
+        if event.modifierFlags.contains(.control) {
+            toggleControlSelection(with: event)
+            return
+        }
+        if let selectionFocus, selectionFocus >= 0 { browseOlderEntries?() }
         super.mouseDown(with: event)
     }
+
+    override func rightMouseDown(with event: NSEvent) {
+        // Control-click is also available as an additive selection gesture.
+        if event.buttonNumber == 0, event.modifierFlags.contains(.control) {
+            toggleControlSelection(with: event)
+        } else { super.rightMouseDown(with: event) }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        selectionMenu(for: row(at: convert(event.locationInWindow, from: nil)))
+    }
+
+    func selectionMenu(for position: Int) -> NSMenu? {
+        guard position >= 0, position < numberOfRows else { return nil }
+        browseOlderEntries?()
+        window?.makeFirstResponder(self)
+        if !selectedRowIndexes.contains(position) {
+            selectionFocus = position
+            selectRowIndexes(IndexSet(integer: position), byExtendingSelection: false)
+        }
+        let count = selectedRowIndexes.count
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let copy = menu.addItem(withTitle: count == 1 ? "Copy Entry" : "Copy \(Format.count(count)) Entries", action: #selector(copy(_:)), keyEquivalent: "")
+        copy.target = self
+        let export = menu.addItem(withTitle: count == 1 ? "Export Entry to Log File…" : "Export \(Format.count(count)) Entries to Log File…", action: #selector(exportSelection(_:)), keyEquivalent: "")
+        export.target = self
+        if count == 1 {
+            menu.addItem(.separator())
+            let inspect = menu.addItem(withTitle: "Open Entry in Window", action: #selector(inspectSelection(_:)), keyEquivalent: "")
+            inspect.target = self
+        }
+        return menu
+    }
+
     override func keyDown(with event: NSEvent) {
+        selectionFocus = nil
+        navigatingBackwards = [126, 116, 115].contains(event.keyCode)
         if [125, 116, 115].contains(event.keyCode) { browseOlderEntries?() }
         if event.keyCode == 49 || event.keyCode == 124 || event.keyCode == 123 { toggleExpanded?() }
         else { super.keyDown(with: event) }
@@ -329,13 +393,15 @@ struct LogTable: NSViewRepresentable {
         table.intercellSpacing = .zero
         table.rowHeight = 38
         table.selectionHighlightStyle = .regular
-        table.allowsMultipleSelection = false
+        table.allowsMultipleSelection = true
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         table.delegate = context.coordinator; table.dataSource = context.coordinator
         table.target = context.coordinator
         table.doubleAction = #selector(Coordinator.inspectEntry(_:))
-        table.toolTip = "Click an entry to hold your reading position while live updates continue. Double-click to inspect it in a separate, resizable window. Jump to live resumes auto-scroll."
+        table.toolTip = "Click to select an entry, Shift-click for a range, or Command/Control-click to toggle individual entries. Right-click to copy or export the selection. Double-click to inspect an entry in a separate window. Jump to live resumes auto-scroll."
         table.copyEntry = { workspace.copySelected() }
+        table.exportEntries = { workspace.exportSelected() }
+        table.inspectSelectedEntry = { if let position = workspace.selectedPosition { workspace.openEntryWindow(position) } }
         table.browseOlderEntries = { if workspace.autoScroll { workspace.autoScroll = false } }
         table.toggleExpanded = {
             guard let position = workspace.selectedPosition, let row = workspace.results?.row(position), row.lines > 1 else { return }
@@ -394,10 +460,8 @@ struct LogTable: NSViewRepresentable {
             }
             table.reloadData(forRowIndexes: table.rows(in: scroll.documentVisibleRect).indexSet, columnIndexes: IndexSet(integer: 0))
         }
-        if let position = workspace.selectedPosition, table.selectedRow != position, position < table.numberOfRows {
-            table.selectRowIndexes(IndexSet(integer: position), byExtendingSelection: false)
-        } else if workspace.selectedPosition == nil, table.selectedRow >= 0 {
-            table.deselectAll(nil)
+        if table.selectedRowIndexes != workspace.selectedPositions {
+            table.selectRowIndexes(workspace.selectedPositions, byExtendingSelection: false)
         }
         if let target = workspace.scrollTarget, target >= 0, target < table.numberOfRows {
             table.layoutSubtreeIfNeeded()
@@ -546,9 +610,13 @@ struct LogTable: NSViewRepresentable {
             return cell
         }
         func tableViewSelectionDidChange(_ notification: Notification) {
-            guard !updating, let table, table.selectedRow >= 0 else { return }
+            guard !updating, let table else { return }
             if workspace.autoScroll { workspace.autoScroll = false }
-            workspace.select(table.selectedRow)
+            let selection = table.selectedRowIndexes
+            let added = selection.subtracting(workspace.selectedPositions)
+            let primary = table.selectionFocus.flatMap { selection.contains($0) ? $0 : nil }
+                ?? (table.navigatingBackwards ? added.first : added.last)
+            workspace.select(selection, primary: primary)
         }
         @objc func inspectEntry(_ sender: NSTableView) {
             guard sender.clickedRow >= 0, sender.clickedRow < sender.numberOfRows else { return }

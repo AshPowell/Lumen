@@ -1,4 +1,5 @@
 use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone};
+use flate2::bufread::MultiGzDecoder;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -6,6 +7,8 @@ use std::borrow::Cow;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fs::{File, Metadata};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -104,7 +107,118 @@ struct Index {
     elapsed_ms: u128,
     reset_bookmarks: bool,
     laravel: bool,
+    openvpn: bool,
+    w3c_fields: Vec<String>,
+    w3c_headers: Vec<(u64, String)>,
     encoding: Encoding,
+    source_metadata: Metadata,
+    gzip: bool,
+}
+
+struct LogSource {
+    file: File,
+    metadata: Metadata,
+    original: Metadata,
+    gzip: bool,
+    reused: bool,
+}
+
+fn same_file_version(left: &Metadata, right: &Metadata) -> bool {
+    left.ino() == right.ino()
+        && left.dev() == right.dev()
+        && left.len() == right.len()
+        && left.mtime() == right.mtime()
+        && left.mtime_nsec() == right.mtime_nsec()
+}
+
+fn temporary_log() -> Result<File, String> {
+    let path = std::env::temp_dir().join("lumen-gzip-XXXXXX");
+    let mut template = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| "The temporary folder path is invalid.".to_string())?
+        .into_bytes_with_nul();
+    // mkstemp creates a private file and replaces only the six X characters.
+    // The buffer is writable and NUL-terminated for the duration of this call.
+    let descriptor = unsafe { libc::mkstemp(template.as_mut_ptr().cast()) };
+    if descriptor < 0 {
+        return Err(format!(
+            "Cannot create temporary log storage: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // Ownership of this new descriptor transfers to File, including on errors.
+    let file = unsafe { File::from_raw_fd(descriptor) };
+    // Unlink immediately: the data remains available through open descriptors
+    // and the operating system reclaims it after the final reader closes.
+    if unsafe { libc::unlink(template.as_ptr().cast()) } != 0 {
+        return Err(format!(
+            "Cannot prepare temporary log storage: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        return Err(format!(
+            "Cannot prepare temporary log storage: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(file)
+}
+
+fn open_source(path: &str, previous: Option<&Index>) -> Result<LogSource, String> {
+    let source = File::open(path).map_err(|error| format!("Cannot open file: {error}"))?;
+    let original = source.metadata().map_err(|error| error.to_string())?;
+    if !original.is_file() {
+        return Err("Choose a regular log or text file.".into());
+    }
+    let mut magic = [0; 2];
+    let amount = source
+        .read_at(&mut magic, 0)
+        .map_err(|error| error.to_string())?;
+    let gzip = (amount == 2 && magic == [0x1f, 0x8b])
+        || std::path::Path::new(path)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("gz"));
+    if gzip {
+        if let Some(old) = previous
+            && old.gzip
+            && same_file_version(&old.source_metadata, &original)
+        {
+            return Ok(LogSource {
+                file: old.file.try_clone().map_err(|error| error.to_string())?,
+                metadata: old.metadata.clone(),
+                original,
+                gzip,
+                reused: true,
+            });
+        }
+        let mut file = temporary_log()?;
+        let reader = BufReader::with_capacity(
+            1024 * 1024,
+            PositionalReader {
+                file: &source,
+                position: 0,
+                end: original.len(),
+            },
+        );
+        let mut decoder = MultiGzDecoder::new(reader);
+        std::io::copy(&mut decoder, &mut file)
+            .map_err(|error| format!("Cannot decompress this gzip log: {error}. The archive may be damaged or incomplete."))?;
+        let metadata = file.metadata().map_err(|error| error.to_string())?;
+        return Ok(LogSource {
+            file,
+            metadata,
+            original,
+            gzip,
+            reused: false,
+        });
+    }
+    Ok(LogSource {
+        file: source,
+        metadata: original.clone(),
+        original,
+        gzip,
+        reused: false,
+    })
 }
 
 #[derive(Clone, Deserialize)]
@@ -204,7 +318,7 @@ fn date_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     PATTERN.get_or_init(|| {
         Regex::new(
-            r"^\[?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)",
+            r"^\[?(\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)",
         )
         .expect("valid date pattern")
     })
@@ -212,7 +326,25 @@ fn date_pattern() -> &'static Regex {
 
 fn level_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| Regex::new(r"(?i)(?:^|[\s.\[\]:])(TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERR(?:OR)?|CRITICAL|FATAL|ALERT|EMERGENCY)(?:$|[\s\]:.])").expect("valid level pattern"))
+    PATTERN.get_or_init(|| Regex::new(r"(?i)(?:^|[\s.\[\]:])(TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERR(?:OR)?|CRIT(?:ICAL)?|FATAL|ALERT|EMERG(?:ENCY)?)(?:$|[\s\]:.])").expect("valid level pattern"))
+}
+
+fn openvpn_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(r"^\[(?<date>[A-Z][a-z]{2} +\d{1,2}, \d{4}, \d{2}:\d{2}:\d{2}(?:[.,]\d+)?)\]\s?")
+            .expect("valid OpenVPN header")
+    })
+}
+
+fn log_prefix(text: &str) -> &str {
+    text.trim_start_matches(['\u{feff}', '⏎'])
+}
+
+fn parse_openvpn_header(text: &str) -> Option<i64> {
+    openvpn_pattern()
+        .captures(log_prefix(text))
+        .and_then(|capture| parse_date(&capture["date"]))
 }
 
 fn laravel_pattern() -> &'static Regex {
@@ -232,6 +364,12 @@ fn parse_laravel_header(text: &str) -> Option<(i64, usize)> {
 }
 
 fn parse_date(value: &str) -> Option<i64> {
+    if let Ok(date) = NaiveDateTime::parse_from_str(value, "%b %e, %Y, %H:%M:%S%.f") {
+        return Local
+            .from_local_datetime(&date)
+            .earliest()
+            .map(|date| date.timestamp_millis());
+    }
     let normalised = value.replace(',', ".");
     if let Ok(date) = DateTime::parse_from_rfc3339(&normalised) {
         return Some(date.timestamp_millis());
@@ -245,7 +383,12 @@ fn parse_date(value: &str) -> Option<i64> {
             return Some(date.timestamp_millis());
         }
     }
-    for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
+    for format in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y/%m/%d %H:%M:%S%.f",
+        "%a %b %e %H:%M:%S%.f %Y",
+    ] {
         if let Ok(date) = NaiveDateTime::parse_from_str(&normalised, format) {
             // Resolve ambiguous local times consistently to their earlier occurrence.
             return Local
@@ -265,13 +408,57 @@ fn level_number(value: &str) -> Option<usize> {
         "NOTICE" => Some(3),
         "WARN" | "WARNING" => Some(4),
         "ERROR" | "ERR" => Some(5),
-        "FATAL" | "CRITICAL" | "ALERT" | "EMERGENCY" => Some(6),
+        "FATAL" | "CRIT" | "CRITICAL" | "ALERT" | "EMERG" | "EMERGENCY" => Some(6),
         _ => None,
     }
 }
 
+fn http_level(status: &str) -> Option<usize> {
+    match status.parse::<u16>().ok()? {
+        100..=399 => Some(2),
+        400..=499 => Some(4),
+        500..=599 => Some(5),
+        _ => None,
+    }
+}
+
+fn w3c_header(text: &str, fields: &mut Vec<String>) -> Option<(Option<i64>, Option<usize>, bool)> {
+    if let Some(columns) = text.strip_prefix("#Fields:") {
+        *fields = columns.split_whitespace().map(str::to_string).collect();
+        return Some((None, None, true));
+    }
+    if text.starts_with('#')
+        && (!fields.is_empty()
+            || text.starts_with("#Software:")
+            || text.starts_with("#Version:")
+            || text.starts_with("#Date:"))
+    {
+        return Some((None, None, true));
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    let values: Vec<_> = text.split_whitespace().take(fields.len() + 1).collect();
+    if values.len() != fields.len() {
+        return None;
+    }
+    let field = |name| {
+        fields
+            .iter()
+            .position(|column| column == name)
+            .map(|at| values[at])
+    };
+    // IIS W3C dates are UTC, regardless of the machine's local timezone.
+    let timestamp = field("date").zip(field("time")).and_then(|(date, time)| {
+        NaiveDateTime::parse_from_str(&format!("{date} {time}"), "%Y-%m-%d %H:%M:%S%.f")
+            .ok()
+            .map(|date| date.and_utc().timestamp_millis())
+    });
+    Some((timestamp, field("sc-status").and_then(http_level), true))
+}
+
 fn header(text: &str) -> (Option<i64>, Option<usize>, bool) {
-    let trimmed = text.trim_start_matches('\u{feff}');
+    let trimmed = log_prefix(text);
     if trimmed.starts_with('{')
         && let Ok(value) = serde_json::from_str::<Value>(trimmed)
     {
@@ -293,6 +480,9 @@ fn header(text: &str) -> (Option<i64>, Option<usize>, bool) {
     let level = level_pattern()
         .captures(&prefix)
         .and_then(|captures| level_number(&captures[1]));
+    if let Some(date) = parse_openvpn_header(trimmed) {
+        return (Some(date), level, true);
+    }
     if date.is_some() {
         return (date, level, true);
     }
@@ -301,6 +491,16 @@ fn header(text: &str) -> (Option<i64>, Option<usize>, bool) {
         && let Some(end) = prefix[start + 1..].find(']')
         && let Some(date) = parse_date(&prefix[start + 1..start + 1 + end])
     {
+        let remainder = &trimmed[start + 1 + end + 1..];
+        static STATUS: OnceLock<Regex> = OnceLock::new();
+        let status = STATUS.get_or_init(|| {
+            Regex::new(r#"^\s+"(?:[^"\\]|\\.)*"\s+([1-5]\d{2})(?:\s|$)"#)
+                .expect("valid access status")
+        });
+        let level = status
+            .captures(remainder)
+            .and_then(|capture| http_level(&capture[1]))
+            .or(level);
         return (Some(date), level, true);
     }
     // Traditional syslog omits the year; use the current local year.
@@ -330,22 +530,48 @@ fn header(text: &str) -> (Option<i64>, Option<usize>, bool) {
 }
 
 fn build_index(path: &str, previous: Option<&Index>) -> Result<Arc<Index>, String> {
-    build_index_encoded(path, previous, None)
+    let started = Instant::now();
+    let mut index = build_index_encoded(path, previous, None, open_source(path, previous)?)?;
+    Arc::get_mut(&mut index).unwrap().elapsed_ms = started.elapsed().as_millis();
+    Ok(index)
 }
 
 fn build_index_encoded(
     path: &str,
     previous: Option<&Index>,
     forced: Option<Encoding>,
+    source: LogSource,
 ) -> Result<Arc<Index>, String> {
     let started = Instant::now();
-    let file = File::open(path).map_err(|error| format!("Cannot open file: {error}"))?;
-    let metadata = file.metadata().map_err(|error| error.to_string())?;
-    if !metadata.is_file() {
-        return Err("Choose a regular log or text file.".into());
+    let LogSource {
+        file,
+        metadata,
+        original: source_metadata,
+        gzip,
+        reused,
+    } = source;
+    if reused && let Some(old) = previous {
+        return Ok(Arc::new(Index {
+            file,
+            path: path.into(),
+            metadata,
+            entries: old.entries.clone(),
+            line_count: old.line_count,
+            elapsed_ms: started.elapsed().as_millis(),
+            reset_bookmarks: false,
+            laravel: old.laravel,
+            openvpn: old.openvpn,
+            w3c_fields: old.w3c_fields.clone(),
+            w3c_headers: old.w3c_headers.clone(),
+            encoding: old.encoding,
+            source_metadata,
+            gzip,
+        }));
     }
     let appending = previous.is_some_and(|old| {
-        old.metadata.ino() == metadata.ino()
+        !gzip
+            && !old.gzip
+            && old.metadata.ino() == metadata.ino()
             && old.metadata.dev() == metadata.dev()
             && metadata.len() > old.metadata.len()
     });
@@ -369,16 +595,23 @@ fn build_index_encoded(
     let mut offset = 0;
     let mut line_count = 0;
     let mut laravel = false;
+    let mut openvpn = false;
+    let mut w3c_fields = Vec::new();
+    let mut w3c_headers = Vec::new();
     if let Some(old) = previous
         && appending
         && old.encoding == encoding
     {
         entries = old.entries.clone();
         laravel = old.laravel;
+        openvpn = old.openvpn;
+        w3c_fields = old.w3c_fields.clone();
+        w3c_headers = old.w3c_headers.clone();
         if let Some(last) = entries.pop() {
             offset = last.offset;
             line_count = last.line - 1;
         }
+        w3c_headers.retain(|(start, _)| *start < offset);
     }
     let mut reader = BufReader::with_capacity(
         1024 * 1024,
@@ -390,25 +623,63 @@ fn build_index_encoded(
     );
     let mut prefix = Vec::with_capacity(16 * 1024);
     let mut validator = Utf8Validator::default();
+    let mut pending = Vec::new();
+    let mut current_line = line_count + 1;
     loop {
         // Retain only a small prefix even when an individual physical line is huge.
         prefix.clear();
         let mut length = 0u64;
+        let mut newline = false;
+        if !pending.is_empty() {
+            prefix.extend_from_slice(&pending);
+            validator.feed(&pending);
+            length += pending.len() as u64;
+            pending.clear();
+        }
         loop {
             let available = reader.fill_buf().map_err(|error| error.to_string())?;
             if available.is_empty() {
                 break;
             }
-            let consumed = available
+            let boundary = available
                 .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(available.len(), |at| at + 1);
+                .position(|byte| *byte == b'\n' || (encoding == Encoding::Utf8 && *byte == 0xe2));
+            if boundary == Some(0) && available[0] == 0xe2 {
+                let split = openvpn || parse_openvpn_header(&encoding.decode(&prefix)).is_some();
+                let mut marker = Vec::with_capacity(4);
+                // Read this short delimiter across buffer boundaries without
+                // retaining a complete physical line or changing source offsets.
+                for expected in if split {
+                    b"\xe2\x8f\x8e[".as_slice()
+                } else {
+                    b"\xe2".as_slice()
+                } {
+                    let bytes = reader.fill_buf().map_err(|error| error.to_string())?;
+                    if bytes.first() != Some(expected) {
+                        break;
+                    }
+                    marker.push(*expected);
+                    reader.consume(1);
+                }
+                if marker.len() == 4 && length > 0 {
+                    pending = marker;
+                    break;
+                }
+                let room = PREVIEW_LIMIT.saturating_sub(prefix.len());
+                prefix.extend_from_slice(&marker[..marker.len().min(room)]);
+                validator.feed(&marker);
+                length += marker.len() as u64;
+                continue;
+            }
+            let consumed = boundary.map_or(available.len(), |at| {
+                if available[at] == b'\n' { at + 1 } else { at }
+            });
             let room = PREVIEW_LIMIT.saturating_sub(prefix.len());
             prefix.extend_from_slice(&available[..consumed.min(room)]);
             if encoding == Encoding::Utf8 {
                 validator.feed(&available[..consumed]);
             }
-            let newline = available[consumed - 1] == b'\n';
+            newline = available[consumed - 1] == b'\n';
             reader.consume(consumed);
             length += consumed as u64;
             if newline {
@@ -418,18 +689,21 @@ fn build_index_encoded(
         if length == 0 {
             break;
         }
-        line_count += 1;
+        line_count = current_line;
         let text = encoding.decode(&prefix);
-        if offset == 0
-            && (prefix.starts_with(&[0xff, 0xfe])
-                || prefix.starts_with(&[0xfe, 0xff])
-                || prefix.contains(&0))
-        {
-            return Err("This file uses UTF-16 or contains binary data. Convert it to UTF-8 before opening it.".into());
+        if offset == 0 {
+            if prefix.starts_with(&[0xff, 0xfe]) || prefix.starts_with(&[0xfe, 0xff]) {
+                return Err("This text log uses UTF-16, which is not supported yet. Convert it to UTF-8 before opening it.".into());
+            }
+            if prefix.contains(&0) {
+                return Err("This file contains binary data. Open a text log or a gzip-compressed text log.".into());
+            }
         }
         let text = text.trim_end_matches(['\r', '\n']);
         let laravel_header = parse_laravel_header(text);
         laravel |= laravel_header.is_some();
+        let vpn_date = parse_openvpn_header(text);
+        openvpn |= !laravel && vpn_date.is_some();
         // Once a Laravel header is recognised, only another Laravel header starts
         // an entry. Exception chains, JSON context and closing quotes are bodies,
         // even when they are not indented or resemble another log format.
@@ -439,30 +713,49 @@ fn build_index_encoded(
                 laravel_header.map(|(_, level)| level),
                 laravel_header.is_some(),
             )
+        } else if openvpn {
+            (vpn_date, header(text).1, vpn_date.is_some())
         } else {
-            header(text)
+            w3c_header(log_prefix(text), &mut w3c_fields).unwrap_or_else(|| header(text))
         };
+        if !laravel && !openvpn && log_prefix(text).starts_with("#Fields:") {
+            w3c_headers.push((offset, log_prefix(text).to_string()));
+        }
         if starts_entry || entries.is_empty() {
             entries.push(Entry {
                 offset,
                 length,
-                line: line_count,
+                line: current_line,
                 lines: 1,
                 timestamp,
                 level,
             });
         } else if let Some(last) = entries.last_mut() {
             last.length += length;
-            last.lines += 1;
+            last.lines = current_line - last.line + 1;
         }
         offset += length;
+        if newline {
+            current_line += 1;
+        }
     }
     if encoding == Encoding::Utf8
         && (validator.invalid || (!validator.tail.is_empty() && !appending))
     {
         // Rebuild consistently as Latin-1 only when UTF-8 validation fails.
         // Ordinary UTF-8 files still need just one streaming indexing pass.
-        let mut rebuilt = build_index_encoded(path, previous, Some(Encoding::Latin1))?;
+        let mut rebuilt = build_index_encoded(
+            path,
+            previous,
+            Some(Encoding::Latin1),
+            LogSource {
+                file,
+                metadata,
+                original: source_metadata,
+                gzip,
+                reused: false,
+            },
+        )?;
         Arc::get_mut(&mut rebuilt).unwrap().elapsed_ms = started.elapsed().as_millis();
         return Ok(rebuilt);
     }
@@ -475,7 +768,12 @@ fn build_index_encoded(
         elapsed_ms: started.elapsed().as_millis(),
         reset_bookmarks,
         laravel,
+        openvpn,
+        w3c_fields,
+        w3c_headers,
         encoding,
+        source_metadata,
+        gzip,
     }))
 }
 
@@ -707,7 +1005,8 @@ fn summary(results: &Results) -> Value {
             }
         }
     }
-    json!({"path": index.path, "bytes": index.metadata.len(), "total": index.entries.len(),
+    json!({"path": index.path, "bytes": index.metadata.len(), "source_bytes": index.source_metadata.len(),
+        "gzip": index.gzip, "total": index.entries.len(),
         "lines": index.line_count, "visible": results.ids.len(), "matches": results.matches,
         "rule_counts": results.rule_counts, "levels": levels, "from": minimum, "to": maximum,
         "bins": bins, "minimap": results.minimap, "encoding": index.encoding.name(),
@@ -1029,6 +1328,17 @@ fn row_with_limit(
     let limit = if detail { DETAIL_LIMIT } else { preview_limit };
     let raw = read_entry(&results.index, entry, limit)?;
     let first = raw.lines().next().unwrap_or("");
+    // Retain the field declaration when exporting selected/filtered W3C rows.
+    // Store declarations once per file, rather than adding metadata to every entry.
+    let export_header = if detail && !log_prefix(first).starts_with('#') {
+        let headers = &results.index.w3c_headers;
+        headers
+            .partition_point(|(offset, _)| *offset < entry.offset)
+            .checked_sub(1)
+            .map(|at| headers[at].1.as_str())
+    } else {
+        None
+    };
     let mut message = first.to_string();
     let mut channel = None;
     let mut original_level = None;
@@ -1039,6 +1349,15 @@ fn row_with_limit(
         message = first[found.end()..]
             .trim_start_matches([']', ' ', '\t'])
             .to_string();
+    }
+    let clean_first = log_prefix(first);
+    if let Some(capture) = openvpn_pattern().captures(clean_first) {
+        message = clean_first[capture.get(0).unwrap().end()..].to_string();
+    } else if clean_first.starts_with('[')
+        && let Some(end) = clean_first.find(']')
+        && parse_date(&clean_first[1..end]).is_some()
+    {
+        message = clean_first[end + 1..].trim_start().to_string();
     }
     if let Some(found) = level_pattern().find(&message)
         && found.start() < 40
@@ -1131,7 +1450,7 @@ fn row_with_limit(
         json!({"id":id,"line":entry.line,"lines":entry.lines,"timestamp":entry.timestamp,
         "level":original_level.unwrap_or_else(|| entry.level.map(|level| LEVELS[level]).unwrap_or("TEXT").to_string()), "message":message,
         "channel":channel,"context":context,"context_json":context_json,"exceptions":exceptions,"message_body":message_body,
-        "raw":if detail { raw.as_str() } else { "" }, "preview":raw.lines().skip(1).take(8).collect::<Vec<_>>().join("\n"),
+        "raw":if detail { raw.as_str() } else { "" }, "export_header":export_header, "preview":raw.lines().skip(1).take(8).collect::<Vec<_>>().join("\n"),
         "bytes":entry.length,"truncated":entry.length > limit as u64,"highlights":highlights,
         "matching_rules":matching_rules,"match_previews":match_previews}),
     )

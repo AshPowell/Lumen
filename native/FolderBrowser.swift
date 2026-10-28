@@ -42,9 +42,11 @@ struct LogFolder: Identifiable {
     }
 
     static func accepts(_ url: URL) -> Bool {
+        if url.pathExtension.lowercased() == "gz" { return accepts(url.deletingPathExtension()) }
         let name = url.lastPathComponent.lowercased()
-        guard !["gz", "zip", "bz2", "xz", "zst"].contains(url.pathExtension.lowercased()) else { return false }
-        return ["log", "txt", "out", "jsonl", "ndjson"].contains(url.pathExtension.lowercased()) || name.contains(".log.")
+        guard !["zip", "bz2", "xz", "zst"].contains(url.pathExtension.lowercased()) else { return false }
+        let webLog = ["access_log", "error_log", "access.log", "error.log"].contains { name == $0 || name.hasPrefix($0 + ".") }
+        return ["log", "txt", "out", "jsonl", "ndjson"].contains(url.pathExtension.lowercased()) || name.contains(".log.") || webLog
     }
 }
 
@@ -98,7 +100,7 @@ struct FolderBrowser: View {
                 Text("FOLDERS").font(.system(size: 9, weight: .semibold)).tracking(1.4)
                 Spacer()
                 if workspace.folderBusy { ProgressView().controlSize(.mini) }
-                Button(action: workspace.chooseFolder) { Image(systemName: "folder.badge.plus").font(.system(size: 12)) }
+                Button(action: workspace.chooseFolder) { Image(systemName: "folder.badge.plus").font(.system(size: 12)).frame(width: 28, height: 28).contentShape(Rectangle()) }
                     .buttonStyle(.plain).help("Browse a folder and its log files (⇧⌘O). Files are indexed when you open them from the list.")
             }.foregroundStyle(Palette.muted).padding(.horizontal, 5)
             if !workspace.folders.isEmpty {
@@ -107,7 +109,8 @@ struct FolderBrowser: View {
                     TextField("Filter filenames…", text: $workspace.folderSearch).textFieldStyle(.plain).font(.system(size: 11))
                         .help("Filter the folder list by filename. Use the main search above the log to find text inside entries.")
                     if !workspace.folderSearch.isEmpty {
-                        Button { workspace.folderSearch = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).help("Clear the filename filter and show all log files in these folders.")
+                        Button { workspace.folderSearch = "" } label: { Image(systemName: "xmark.circle.fill").frame(width: 24, height: 24).contentShape(Rectangle()) }.buttonStyle(.plain).help("Clear the filename filter and show all log files in these folders.")
+                            .accessibilityLabel("Clear filename filter")
                     }
                 }.font(.system(size: 10)).padding(10)
                     .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
@@ -136,7 +139,7 @@ struct FolderBrowser: View {
                                     Text(folder.url.lastPathComponent).font(.system(size: 11, weight: .medium)).lineLimit(1)
                                     Spacer(minLength: 0)
                                     Text("\(folder.fileCount)").font(.system(size: 9)).foregroundStyle(Palette.muted)
-                                    Button { workspace.openFolder(folder.url) } label: { Image(systemName: "arrow.clockwise").font(.system(size: 10)) }
+                                    Button { workspace.openFolder(folder.url) } label: { Image(systemName: "arrow.clockwise").font(.system(size: 10)).frame(width: 28, height: 28).contentShape(Rectangle()) }
                                         .buttonStyle(.plain).foregroundStyle(Palette.muted).help("Rescan this folder for added or removed log files. Use Reload above the log to refresh an open file’s contents.")
                                 }
                             }.contextMenu {
