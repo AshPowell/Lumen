@@ -32,7 +32,7 @@ xcrun swiftc -swift-version 5 -O \
     -file-compilation-dir /build/lumen \
     -target "$(uname -m)-apple-macosx26.0" \
     -import-objc-header native/Engine.h \
-    native/Models.swift native/FolderBrowser.swift native/MessageContent.swift native/SourceLocation.swift native/LogTable.swift native/Inspector.swift native/Views.swift native/Main.swift \
+    native/Models.swift native/FolderBrowser.swift native/MessageContent.swift native/SourceLocation.swift native/Minimap.swift native/LogTable.swift native/Inspector.swift native/Views.swift native/Main.swift \
     "$WORK_DIR/rust/release/liblumen_engine.a" \
     -framework SwiftUI -framework AppKit -framework UniformTypeIdentifiers \
     -o "$APP_DIR/Contents/MacOS/Lumen"

@@ -139,7 +139,7 @@ private struct EntryDetail: View {
         return entryContent
     }
 
-    private var messagePreview: String { String(row.message.prefix(4096)) }
+    private var messagePreview: String { MessageContent.read(String(row.message.prefix(4096))).readableText }
 
     private var exception: LogException? { row.exceptions.indices.contains(chain) ? row.exceptions[chain] : nil }
     private var sourceDocument: LogDocument? {
@@ -188,12 +188,12 @@ private struct EntryDetail: View {
                     HStack {
                         Text(content.map { $0.payloads.isEmpty ? "Message text" : "\($0.languages) detected · \($0.payloads.count) \($0.payloads.count == 1 ? "block" : "blocks")" } ?? "Preparing message…")
                             .font(.system(size: 11)).foregroundStyle(Palette.muted)
-                        if entryContent?.decodedMessage != nil {
+                        if decodedContent != nil {
                             Picker("Content", selection: $messageOnly) {
-                                Text("Message field").tag(true)
+                                Text(row.message_body == nil ? "Message field" : "Message").tag(true)
                                 Text("Whole entry").tag(false)
                             }.pickerStyle(.segmented).labelsHidden().frame(width: 190)
-                                .help("Read the decoded message field from a JSON log, or format the complete JSON record including its metadata.")
+                                .help("Read just the message, or format the complete entry including its metadata and context.")
                         }
                         Spacer()
                         Toggle("Format JSON / XML", isOn: $pretty).toggleStyle(.checkbox).font(.system(size: 11))
@@ -230,9 +230,10 @@ private struct EntryDetail: View {
             })
             .task(id: row.raw) {
                 let raw = row.raw
+                let message = row.message_body
                 let prepared = await Task.detached(priority: .userInitiated) {
                     let entry = MessageContent.read(raw)
-                    let decoded = entry.decodedMessage.map { MessageContent.read($0) }
+                    let decoded = (message ?? entry.decodedMessage).map { MessageContent.read($0) }
                     return (entry, decoded)
                 }.value
                 guard !Task.isCancelled else { return }
@@ -271,7 +272,7 @@ private struct EntryDetail: View {
                 }
                 Text(workspace.linkedText(messagePreview)).font(.system(size: workspace.fontSize + 2, weight: .medium)).lineSpacing(5)
                     .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                if messagePreview != row.message {
+                if row.message.prefix(4097).count > 4096 {
                     Button("Read the complete message") { tab = "Message" }
                         .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Palette.accent)
                 }
@@ -366,7 +367,10 @@ private struct EntryDetail: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 9) {
                     if let exception {
-                        Text(workspace.linkedText(exception.message)).font(.system(size: workspace.fontSize, weight: .medium)).lineSpacing(4).textSelection(.enabled).padding(.bottom, 7)
+                        Text(workspace.linkedText(MessageContent.read(exception.message).readableText)).font(.system(size: workspace.fontSize, weight: .medium)).lineSpacing(4).textSelection(.enabled).padding(.bottom, 7)
+                        if let location = exception.location {
+                            Text(workspace.linkedText(location)).font(.system(size: workspace.fontSize - 1, design: .monospaced)).textSelection(.enabled).padding(.bottom, 7)
+                        }
                     }
                     ForEach(shownFrames) { frame in StackFrameView(frame: frame, workspace: workspace) }
                     if exception == nil {

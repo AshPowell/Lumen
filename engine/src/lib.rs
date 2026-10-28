@@ -2,6 +2,7 @@ use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fs::{File, Metadata};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -11,6 +12,7 @@ use std::time::Instant;
 
 const PREVIEW_LIMIT: usize = 16 * 1024;
 const DETAIL_LIMIT: usize = 16 * 1024 * 1024;
+const MINIMAP_BINS: usize = 2048;
 const LEVELS: [&str; 7] = ["TRACE", "DEBUG", "INFO", "NOTICE", "WARN", "ERROR", "FATAL"];
 
 #[derive(Clone)]
@@ -23,6 +25,76 @@ struct Entry {
     level: Option<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Encoding {
+    Utf8,
+    Latin1,
+}
+
+impl Encoding {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Utf8 => "UTF-8",
+            Self::Latin1 => "ISO-8859-1",
+        }
+    }
+
+    fn decode(self, bytes: &[u8]) -> Cow<'_, str> {
+        match self {
+            Self::Utf8 => String::from_utf8_lossy(bytes),
+            Self::Latin1 if bytes.is_ascii() => String::from_utf8_lossy(bytes),
+            Self::Latin1 => Cow::Owned(bytes.iter().map(|byte| char::from(*byte)).collect()),
+        }
+    }
+}
+
+// Validate every byte while indexing, including text beyond row previews, and
+// retain only an incomplete UTF-8 character between buffered reads.
+#[derive(Default)]
+struct Utf8Validator {
+    tail: Vec<u8>,
+    invalid: bool,
+}
+
+impl Utf8Validator {
+    fn feed(&mut self, mut bytes: &[u8]) {
+        if self.invalid {
+            return;
+        }
+        if !self.tail.is_empty() {
+            let needed = self.tail[0].leading_ones() as usize - self.tail.len();
+            let amount = needed.min(bytes.len());
+            self.tail.extend_from_slice(&bytes[..amount]);
+            bytes = &bytes[amount..];
+            if amount < needed {
+                return;
+            }
+            if std::str::from_utf8(&self.tail).is_err() {
+                self.invalid = true;
+                return;
+            }
+            self.tail.clear();
+        }
+        if let Err(error) = std::str::from_utf8(bytes) {
+            if error.error_len().is_some() {
+                self.invalid = true;
+            } else {
+                self.tail.extend_from_slice(&bytes[error.valid_up_to()..]);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default, Serialize)]
+struct MinimapBin {
+    search: bool,
+    highlights: u8,
+}
+
+fn minimap_bin(row: usize, rows: usize, bins: usize) -> usize {
+    ((row as u128 * bins as u128 / rows.max(1) as u128) as usize).min(bins.saturating_sub(1))
+}
+
 struct Index {
     file: File,
     path: String,
@@ -32,6 +104,7 @@ struct Index {
     elapsed_ms: u128,
     reset_bookmarks: bool,
     laravel: bool,
+    encoding: Encoding,
 }
 
 #[derive(Clone, Deserialize)]
@@ -41,6 +114,7 @@ struct Rule {
     regex: bool,
     case_sensitive: bool,
     enabled: bool,
+    colour: usize,
 }
 
 impl Default for Rule {
@@ -50,6 +124,7 @@ impl Default for Rule {
             regex: false,
             case_sensitive: false,
             enabled: true,
+            colour: 0,
         }
     }
 }
@@ -77,6 +152,8 @@ struct Results {
     rules: Vec<(usize, Regex)>,
     rule_counts: Vec<usize>,
     elapsed_ms: u128,
+    minimap: Vec<MinimapBin>,
+    search: Option<Regex>,
 }
 
 struct HighlightLocation {
@@ -253,14 +330,35 @@ fn header(text: &str) -> (Option<i64>, Option<usize>, bool) {
 }
 
 fn build_index(path: &str, previous: Option<&Index>) -> Result<Arc<Index>, String> {
+    build_index_encoded(path, previous, None)
+}
+
+fn build_index_encoded(
+    path: &str,
+    previous: Option<&Index>,
+    forced: Option<Encoding>,
+) -> Result<Arc<Index>, String> {
     let started = Instant::now();
     let file = File::open(path).map_err(|error| format!("Cannot open file: {error}"))?;
     let metadata = file.metadata().map_err(|error| error.to_string())?;
     if !metadata.is_file() {
         return Err("Choose a regular log or text file.".into());
     }
+    let appending = previous.is_some_and(|old| {
+        old.metadata.ino() == metadata.ino()
+            && old.metadata.dev() == metadata.dev()
+            && metadata.len() > old.metadata.len()
+    });
+    let encoding = forced.unwrap_or_else(|| {
+        if appending {
+            previous.unwrap().encoding
+        } else {
+            Encoding::Utf8
+        }
+    });
     let reset_bookmarks = previous.is_some_and(|old| {
-        old.metadata.ino() != metadata.ino()
+        old.encoding != encoding
+            || old.metadata.ino() != metadata.ino()
             || old.metadata.dev() != metadata.dev()
             || metadata.len() < old.metadata.len()
             || (metadata.len() == old.metadata.len()
@@ -272,9 +370,8 @@ fn build_index(path: &str, previous: Option<&Index>) -> Result<Arc<Index>, Strin
     let mut line_count = 0;
     let mut laravel = false;
     if let Some(old) = previous
-        && old.metadata.ino() == metadata.ino()
-        && old.metadata.dev() == metadata.dev()
-        && metadata.len() > old.metadata.len()
+        && appending
+        && old.encoding == encoding
     {
         entries = old.entries.clone();
         laravel = old.laravel;
@@ -292,6 +389,7 @@ fn build_index(path: &str, previous: Option<&Index>) -> Result<Arc<Index>, Strin
         },
     );
     let mut prefix = Vec::with_capacity(16 * 1024);
+    let mut validator = Utf8Validator::default();
     loop {
         // Retain only a small prefix even when an individual physical line is huge.
         prefix.clear();
@@ -307,6 +405,9 @@ fn build_index(path: &str, previous: Option<&Index>) -> Result<Arc<Index>, Strin
                 .map_or(available.len(), |at| at + 1);
             let room = PREVIEW_LIMIT.saturating_sub(prefix.len());
             prefix.extend_from_slice(&available[..consumed.min(room)]);
+            if encoding == Encoding::Utf8 {
+                validator.feed(&available[..consumed]);
+            }
             let newline = available[consumed - 1] == b'\n';
             reader.consume(consumed);
             length += consumed as u64;
@@ -318,7 +419,7 @@ fn build_index(path: &str, previous: Option<&Index>) -> Result<Arc<Index>, Strin
             break;
         }
         line_count += 1;
-        let text = String::from_utf8_lossy(&prefix);
+        let text = encoding.decode(&prefix);
         if offset == 0
             && (prefix.starts_with(&[0xff, 0xfe])
                 || prefix.starts_with(&[0xfe, 0xff])
@@ -356,6 +457,15 @@ fn build_index(path: &str, previous: Option<&Index>) -> Result<Arc<Index>, Strin
         }
         offset += length;
     }
+    if encoding == Encoding::Utf8
+        && (validator.invalid || (!validator.tail.is_empty() && !appending))
+    {
+        // Rebuild consistently as Latin-1 only when UTF-8 validation fails.
+        // Ordinary UTF-8 files still need just one streaming indexing pass.
+        let mut rebuilt = build_index_encoded(path, previous, Some(Encoding::Latin1))?;
+        Arc::get_mut(&mut rebuilt).unwrap().elapsed_ms = started.elapsed().as_millis();
+        return Ok(rebuilt);
+    }
     Ok(Arc::new(Index {
         file,
         path: path.into(),
@@ -365,6 +475,7 @@ fn build_index(path: &str, previous: Option<&Index>) -> Result<Arc<Index>, Strin
         elapsed_ms: started.elapsed().as_millis(),
         reset_bookmarks,
         laravel,
+        encoding,
     }))
 }
 
@@ -382,7 +493,9 @@ fn read_entry(index: &Index, entry: &Entry, limit: usize) -> Result<String, Stri
         read += amount;
     }
     bytes.truncate(read);
-    Ok(String::from_utf8_lossy(&bytes)
+    Ok(index
+        .encoding
+        .decode(&bytes)
         .trim_end_matches(['\n', '\r'])
         .to_string())
 }
@@ -427,6 +540,7 @@ fn run_query(index: Arc<Index>, query: Query) -> Result<Results, String> {
     let mut matches = Vec::new();
     let mut highlight_locations = Vec::new();
     let mut rule_counts = vec![0; query.rules.len()];
+    let mut search_matches = Vec::new();
     let bookmarks = query
         .bookmarks
         .map(|values| values.into_iter().collect::<std::collections::HashSet<_>>());
@@ -490,7 +604,7 @@ fn run_query(index: Arc<Index>, query: Query) -> Result<Results, String> {
                     break;
                 }
                 remaining -= amount as u64;
-                let text = String::from_utf8_lossy(&line);
+                let text = index.encoding.decode(&line);
                 for (at, regex) in &rules {
                     if !hits.iter().any(|hit| hit.rule == *at)
                         && let Some(found) = regex.find(&text)
@@ -503,9 +617,8 @@ fn run_query(index: Arc<Index>, query: Query) -> Result<Results, String> {
                         });
                     }
                 }
-                if search.as_ref().is_some_and(|regex| regex.is_match(&text)) {
-                    search_hit = true;
-                }
+                search_hit |=
+                    !search_hit && search.as_ref().is_some_and(|regex| regex.is_match(&text));
                 line_number += 1;
             }
             next_offset = entry.offset + entry.length;
@@ -533,7 +646,23 @@ fn run_query(index: Arc<Index>, query: Query) -> Result<Results, String> {
         if any {
             highlight_locations.push((ids.len(), hits));
         }
+        if search_hit {
+            search_matches.push(ids.len());
+        }
         ids.push(id);
+    }
+    // Positions follow displayed entries, including matches in collapsed bodies.
+    // Short logs have one bucket per row; large logs keep a bounded overview.
+    let mut minimap = vec![MinimapBin::default(); ids.len().min(MINIMAP_BINS)];
+    for (position, hits) in &highlight_locations {
+        let bin = minimap_bin(*position, ids.len(), minimap.len());
+        for hit in hits {
+            minimap[bin].highlights |= 1 << (query.rules[hit.rule].colour % 6);
+        }
+    }
+    for position in search_matches {
+        let bin = minimap_bin(position, ids.len(), minimap.len());
+        minimap[bin].search = true;
     }
     Ok(Results {
         index,
@@ -543,6 +672,8 @@ fn run_query(index: Arc<Index>, query: Query) -> Result<Results, String> {
         rules,
         rule_counts,
         elapsed_ms: started.elapsed().as_millis(),
+        minimap,
+        search,
     })
 }
 
@@ -579,7 +710,8 @@ fn summary(results: &Results) -> Value {
     json!({"path": index.path, "bytes": index.metadata.len(), "total": index.entries.len(),
         "lines": index.line_count, "visible": results.ids.len(), "matches": results.matches,
         "rule_counts": results.rule_counts, "levels": levels, "from": minimum, "to": maximum,
-        "bins": bins, "index_ms": index.elapsed_ms, "query_ms": results.elapsed_ms,
+        "bins": bins, "minimap": results.minimap, "encoding": index.encoding.name(),
+        "index_ms": index.elapsed_ms, "query_ms": results.elapsed_ms,
         "reset_bookmarks": index.reset_bookmarks, "format": if index.laravel { "Laravel" } else { "Auto" }})
 }
 
@@ -644,7 +776,7 @@ fn highlight_previews(results: &Results, at: usize, entry: &Entry) -> Result<Vec
             BufReader::new(reader)
                 .read_until(b'\n', &mut bytes)
                 .map_err(|error| error.to_string())?;
-            text = String::from_utf8_lossy(&bytes).into_owned();
+            text = results.index.encoding.decode(&bytes).into_owned();
             highlights = text_highlights(results, &text);
             previous_offset = Some(location.offset);
         }
@@ -685,8 +817,10 @@ fn highlight_previews(results: &Results, at: usize, entry: &Entry) -> Result<Vec
                 })
             })
             .collect();
-        previews.push(json!({"rule":location.rule,"line":location.line,"start":begin,
-            "text":format!("{prefix}{excerpt}{suffix}"),"highlights":spans}));
+        previews.push(
+            json!({"rule":location.rule,"line":location.line,"start":begin,
+            "text":format!("{prefix}{excerpt}{suffix}"),"highlights":spans}),
+        );
     }
     Ok(previews)
 }
@@ -881,9 +1015,18 @@ fn exception_sections(text: &str) -> Vec<ExceptionInfo> {
 }
 
 fn row(results: &Results, at: usize, detail: bool) -> Result<Value, String> {
+    row_with_limit(results, at, detail, PREVIEW_LIMIT)
+}
+
+fn row_with_limit(
+    results: &Results,
+    at: usize,
+    detail: bool,
+    preview_limit: usize,
+) -> Result<Value, String> {
     let id = *results.ids.get(at).ok_or("Entry no longer available")?;
     let entry = &results.index.entries[id];
-    let limit = if detail { DETAIL_LIMIT } else { PREVIEW_LIMIT };
+    let limit = if detail { DETAIL_LIMIT } else { preview_limit };
     let raw = read_entry(&results.index, entry, limit)?;
     let first = raw.lines().next().unwrap_or("");
     let mut message = first.to_string();
@@ -891,6 +1034,7 @@ fn row(results: &Results, at: usize, detail: bool) -> Result<Value, String> {
     let mut original_level = None;
     let mut context = None;
     let mut exceptions = Vec::new();
+    let mut message_body = None;
     if let Some(found) = date_pattern().find(first) {
         message = first[found.end()..]
             .trim_start_matches([']', ' ', '\t'])
@@ -933,6 +1077,7 @@ fn row(results: &Results, at: usize, detail: bool) -> Result<Value, String> {
                     break;
                 }
             }
+            message_body = Some(body[..message_end].trim_end().to_string());
             if let Some(Value::Object(values)) = context.as_mut()
                 && let Some(exception) = values.remove("exception")
             {
@@ -940,6 +1085,27 @@ fn row(results: &Results, at: usize, detail: bool) -> Result<Value, String> {
                     exceptions = exception_sections(text);
                 } else {
                     values.insert("exception".to_string(), exception);
+                }
+            }
+            if exceptions.is_empty()
+                && let Some(Value::Object(values)) = context.as_mut()
+                && let Some(trace) = values.get("trace").and_then(Value::as_str)
+            {
+                let frames = stack_frames(trace);
+                if !frames.is_empty() {
+                    let location = values.get("file").and_then(Value::as_str).map(|file| {
+                        values
+                            .get("line")
+                            .and_then(Value::as_u64)
+                            .map_or_else(|| file.to_string(), |line| format!("{file}:{line}"))
+                    });
+                    exceptions.push(ExceptionInfo {
+                        class_name: "Stack trace".to_string(),
+                        message: message_body.as_deref().unwrap_or(&message).to_string(),
+                        location,
+                        frames,
+                    });
+                    values.remove("trace");
                 }
             }
             if exceptions.is_empty() {
@@ -964,7 +1130,7 @@ fn row(results: &Results, at: usize, detail: bool) -> Result<Value, String> {
     Ok(
         json!({"id":id,"line":entry.line,"lines":entry.lines,"timestamp":entry.timestamp,
         "level":original_level.unwrap_or_else(|| entry.level.map(|level| LEVELS[level]).unwrap_or("TEXT").to_string()), "message":message,
-        "channel":channel,"context":context,"context_json":context_json,"exceptions":exceptions,
+        "channel":channel,"context":context,"context_json":context_json,"exceptions":exceptions,"message_body":message_body,
         "raw":if detail { raw.as_str() } else { "" }, "preview":raw.lines().skip(1).take(8).collect::<Vec<_>>().join("\n"),
         "bytes":entry.length,"truncated":entry.length > limit as u64,"highlights":highlights,
         "matching_rules":matching_rules,"match_previews":match_previews}),
@@ -1068,6 +1234,92 @@ pub unsafe extern "C" fn lumen_summary(handle: *const c_void) -> *mut c_char {
         return owned_json(json!({"error":"Missing results"}));
     }
     owned_json(summary(unsafe { &*handle.cast::<Results>() }))
+}
+
+/// # Safety
+/// `handle` must remain a live results handle until this call returns.
+/// Reads at most 1 KiB per sampled entry, independent of the source file size.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_minimap_samples(handle: *const c_void, count: usize) -> *mut c_char {
+    if handle.is_null() {
+        return owned_json(json!([]));
+    }
+    let results = unsafe { &*handle.cast::<Results>() };
+    let count = count.min(1024).min(results.ids.len());
+    let mut samples = Vec::with_capacity(count);
+    for slot in 0..count {
+        let position = if count <= 1 {
+            0
+        } else {
+            (slot as u128 * (results.ids.len() - 1) as u128 / (count - 1) as u128) as usize
+        };
+        if let Ok(value) = row_with_limit(results, position, false, 1024) {
+            let text = value["message"].as_str().unwrap_or("");
+            let search = results
+                .search
+                .as_ref()
+                .map(|pattern| {
+                    pattern
+                        .find_iter(text)
+                        .take(128)
+                        .map(|found| {
+                            json!({"start": text[..found.start()].encode_utf16().count(),
+                        "length": text[found.start()..found.end()].encode_utf16().count()})
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            samples.push(
+                json!({"row": position, "text": text, "level": value["level"],
+                "preview": value["preview"], "highlights": value["highlights"], "search": search}),
+            );
+        }
+    }
+    owned_json(json!(samples))
+}
+
+/// # Safety
+/// `handle` must remain a live results handle until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_minimap_fraction(handle: *const c_void, row: usize) -> f64 {
+    if handle.is_null() {
+        return 0.0;
+    }
+    let results = unsafe { &*handle.cast::<Results>() };
+    results.ids.get(row).map_or(1.0, |id| {
+        (results.index.entries[*id].line - 1) as f64 / results.index.line_count.max(1) as f64
+    })
+}
+
+/// # Safety
+/// `handle` must remain a live results handle until this call returns.
+/// Returns SIZE_MAX when no entries are visible.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_minimap_row(handle: *const c_void, fraction: f64) -> usize {
+    if handle.is_null() {
+        return usize::MAX;
+    }
+    let results = unsafe { &*handle.cast::<Results>() };
+    if results.ids.is_empty() {
+        return usize::MAX;
+    }
+    let line = fraction.clamp(0.0, 1.0) * results.index.line_count.max(1) as f64;
+    let after = results
+        .ids
+        .partition_point(|id| (results.index.entries[*id].line - 1) as f64 <= line);
+    let before = after.saturating_sub(1);
+    // A line inside a multiline entry belongs to that entry, even when its
+    // headline is farther away than the following filtered result.
+    let entry = &results.index.entries[results.ids[before]];
+    if line < (entry.line + entry.lines - 1) as f64 || after == results.ids.len() {
+        return before;
+    }
+    let next = &results.index.entries[results.ids[after]];
+    if line - (entry.line - 1) as f64 <= (next.line - 1) as f64 - line {
+        before
+    } else {
+        after
+    }
 }
 
 /// # Safety

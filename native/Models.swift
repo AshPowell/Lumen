@@ -21,7 +21,8 @@ enum Palette {
     static let panel = Color(nsColor: panelNS)
     static let border = Color(nsColor: native(light: 0x000000, dark: 0xFFFFFF)).opacity(0.09)
     static let shade = Color(nsColor: native(light: 0x000000, dark: 0xFFFFFF))
-    static let accent = Color(nsColor: native(light: 0x276C46, dark: 0xB8E3C2))
+    static let accentNS = native(light: 0x276C46, dark: 0xB8E3C2)
+    static let accent = Color(nsColor: accentNS)
     static let text = Color(nsColor: textNS)
     static let muted = Color(nsColor: mutedNS)
     static let readingBackground = Color(nsColor: readingBackgroundNS)
@@ -72,13 +73,32 @@ struct HighlightRule: Identifiable, Codable, Equatable {
     var colour = 0
 
     var config: [String: Any] {
-        ["text": text, "regex": regex, "case_sensitive": caseSensitive, "enabled": enabled]
+        ["text": text, "regex": regex, "case_sensitive": caseSensitive, "enabled": enabled, "colour": colour]
     }
 }
 
 struct HistogramBin: Decodable {
     let count: Int
     let errors: Int
+}
+
+struct MinimapBin: Decodable {
+    let search: Bool
+    let highlights: Int
+}
+
+struct MinimapMatch: Decodable {
+    let start: Int
+    let length: Int
+}
+
+struct MinimapSample: Decodable {
+    let row: Int
+    let text: String
+    let level: String
+    let preview: String
+    let highlights: [TextHighlight]
+    let search: [MinimapMatch]
 }
 
 struct LogSummary: Decodable {
@@ -97,6 +117,8 @@ struct LogSummary: Decodable {
     let query_ms: Int
     let reset_bookmarks: Bool
     let format: String
+    let encoding: String
+    let minimap: [MinimapBin]
 
     func timelineInterval(for index: Int) -> DateInterval? {
         guard bins.indices.contains(index), let from, let to, to >= from else { return nil }
@@ -139,6 +161,7 @@ struct LogRow: Decodable, Identifiable {
     let timestamp: Int64?
     let level: String
     let message: String
+    let message_body: String?
     let raw: String
     let preview: String
     let bytes: UInt64
@@ -277,6 +300,15 @@ final class LogResults: @unchecked Sendable {
         return (try? JSONDecoder().decode([TextHighlight].self, from: data)) ?? []
     }
 
+    func minimapFraction(at row: Int) -> Double { lumen_minimap_fraction(handle, row) }
+    func minimapSamples(count: Int) -> [MinimapSample] {
+        (try? JSONDecoder().decode([MinimapSample].self, from: consumeString(lumen_minimap_samples(handle, count)))) ?? []
+    }
+    func minimapRow(at fraction: Double) -> Int? {
+        let row = lumen_minimap_row(handle, fraction)
+        return row >= 0 && row < summary.visible ? row : nil
+    }
+
     deinit { lumen_free_results(handle) }
 }
 
@@ -399,6 +431,9 @@ final class Workspace: ObservableObject {
     @Published var inspectorVisible = true
     @Published var timelineVisible = UserDefaults.standard.object(forKey: "timelineVisible") as? Bool ?? true {
         didSet { UserDefaults.standard.set(timelineVisible, forKey: "timelineVisible") }
+    }
+    @Published var minimapVisible = UserDefaults.standard.object(forKey: "minimapVisible") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(minimapVisible, forKey: "minimapVisible") }
     }
     @Published var highlightRevealID = UUID()
     @Published var selectedPosition: Int?

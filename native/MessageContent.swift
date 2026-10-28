@@ -18,6 +18,37 @@ final class MessageContent: NSObject {
     let decodedMessage: String?
     var languages: String { Array(Set(payloads.map { $0.kind.rawValue })).sorted().joined(separator: " · ") }
 
+    // Interpret standalone HTML line breaks in prose, keeping JSON strings and
+    // complete XML documents byte-for-byte intact outside pretty formatting.
+    var readableText: String {
+        let original = source as NSString
+        var output = ""
+        var consumed = 0
+        for payload in payloads {
+            output += Self.readableProse(original.substring(with: NSRange(location: consumed, length: payload.range.location - consumed)))
+            output += original.substring(with: payload.range)
+            consumed = NSMaxRange(payload.range)
+        }
+        return output + Self.readableProse(original.substring(from: consumed))
+    }
+
+    private static let lineBreak = try! NSRegularExpression(pattern: #"(?i)<br\s*/?>"#)
+
+    private static func readableProse(_ text: String) -> String {
+        guard text.contains("<") else { return text }
+        return lineBreak.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "\n")
+    }
+
+    private static func lineBreakEnd(_ units: [UInt16], from start: Int) -> Int? {
+        guard start + 3 < units.count,
+              units[start + 1] == 98 || units[start + 1] == 66,
+              units[start + 2] == 114 || units[start + 2] == 82 else { return nil }
+        var end = start + 3
+        while end < units.count, isSpace(units[end]) { end += 1 }
+        if end < units.count, units[end] == 47 { end += 1 }
+        return end < units.count && units[end] == 62 ? end + 1 : nil
+    }
+
     private static let blockLimit = 16_777_216
     private static let outputLimit = 67_108_864
     private static let cache: NSCache<NSString, MessageContent> = {
@@ -54,6 +85,11 @@ final class MessageContent: NSObject {
                 kind = .json
                 end = Self.jsonEnd(units, from: position, budget: &budget)
             } else if units[position] == 60 {
+                if let end = Self.lineBreakEnd(units, from: position),
+                   !(units[..<position].allSatisfy(Self.isSpace) && units[end...].allSatisfy(Self.isSpace)) {
+                    position = end
+                    continue
+                }
                 kind = .xml
                 end = Self.xmlEnd(units, from: position, budget: &budget)
             } else { position += 1; continue }
@@ -86,11 +122,11 @@ final class MessageContent: NSObject {
         var output = ""
         var consumed = 0
         for payload in payloads {
-            output += original.substring(with: NSRange(location: consumed, length: payload.range.location - consumed))
+            output += Self.readableProse(original.substring(with: NSRange(location: consumed, length: payload.range.location - consumed)))
             output += payload.formatted
             consumed = NSMaxRange(payload.range)
         }
-        output += original.substring(from: consumed)
+        output += Self.readableProse(original.substring(from: consumed))
         formatted = output
     }
 

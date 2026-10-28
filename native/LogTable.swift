@@ -309,8 +309,9 @@ struct LogTable: NSViewRepresentable {
     @ObservedObject var workspace: Workspace
 
     func makeCoordinator() -> Coordinator { Coordinator(workspace: workspace) }
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
+    func makeNSView(context: Context) -> LogTableContainer {
+        let container = LogTableContainer()
+        let scroll = container.scroll
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = true
         scroll.autohidesScrollers = true
@@ -343,24 +344,32 @@ struct LogTable: NSViewRepresentable {
         }
         scroll.documentView = table
         context.coordinator.table = table
+        context.coordinator.minimap = container.minimap
+        container.minimap.beginNavigation = { [weak coordinator = context.coordinator] in coordinator?.workspace.autoScroll = false }
+        container.minimap.navigate = { [weak coordinator = context.coordinator] fraction in coordinator?.navigateMinimap(to: fraction) }
+        container.minimap.jumpToRow = { [weak coordinator = context.coordinator] row in coordinator?.jumpMinimap(to: row) }
         context.coordinator.observeUserScrolling(in: scroll)
-        return scroll
+        return container
     }
 
-    static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+    static func dismantleNSView(_ container: LogTableContainer, coordinator: Coordinator) {
         coordinator.stopObservingUserScrolling()
     }
 
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
+    func updateNSView(_ container: LogTableContainer, context: Context) {
+        let scroll = container.scroll
         let coordinator = context.coordinator
         coordinator.workspace = workspace
         guard let table = coordinator.table else { return }
+        container.showMinimap(workspace.minimapVisible)
         table.backgroundColor = Palette.backgroundNS
         scroll.backgroundColor = Palette.backgroundNS
         table.tableColumns.first?.width = max(700, scroll.contentSize.width)
         coordinator.updating = true
         defer { coordinator.updating = false }
+        var geometryChanged = false
         if coordinator.revision != workspace.revision {
+            geometryChanged = true
             coordinator.revision = workspace.revision
             coordinator.heights.removeAll()
             for position in workspace.expanded {
@@ -369,6 +378,7 @@ struct LogTable: NSViewRepresentable {
             table.reloadData()
         }
         if coordinator.expanded != workspace.expanded {
+            geometryChanged = true
             let changed = coordinator.expanded.symmetricDifference(workspace.expanded).filter { $0 < table.numberOfRows }
             coordinator.expanded = workspace.expanded
             for position in changed {
@@ -394,11 +404,14 @@ struct LogTable: NSViewRepresentable {
             table.scrollRowToVisible(target)
             DispatchQueue.main.async { if workspace.scrollTarget == target { workspace.scrollTarget = nil } }
         }
+        if geometryChanged { table.tile() }
+        coordinator.updateMinimap()
     }
 
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         var workspace: Workspace
         weak var table: NativeTable?
+        weak var minimap: LogMinimap?
         var revision: UUID?
         var expanded: Set<Int> = []
         var heights: [Int: CGFloat] = [:]
@@ -412,6 +425,12 @@ struct LogTable: NSViewRepresentable {
             NotificationCenter.default.addObserver(self, selector: #selector(userDidScroll(_:)),
                 name: NSScrollView.didLiveScrollNotification, object: scroll)
             scroll.contentView.postsFrameChangedNotifications = true
+            scroll.contentView.postsBoundsChangedNotifications = true
+            NotificationCenter.default.addObserver(self, selector: #selector(viewportDidScroll(_:)),
+                name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+            table?.postsFrameChangedNotifications = true
+            NotificationCenter.default.addObserver(self, selector: #selector(viewportDidScroll(_:)),
+                name: NSView.frameDidChangeNotification, object: table)
             NotificationCenter.default.addObserver(self, selector: #selector(viewportDidResize(_:)),
                 name: NSView.frameDidChangeNotification, object: scroll.contentView)
         }
@@ -419,12 +438,61 @@ struct LogTable: NSViewRepresentable {
         func stopObservingUserScrolling() {
             NotificationCenter.default.removeObserver(self, name: NSScrollView.didLiveScrollNotification, object: nil)
             NotificationCenter.default.removeObserver(self, name: NSView.frameDidChangeNotification, object: nil)
+            NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: nil)
+        }
+
+        @objc private func viewportDidScroll(_ notification: Notification) { updateMinimapViewport() }
+
+        func updateMinimap() {
+            guard let table else { return }
+            var plainRow = 0
+            while plainRow < table.numberOfRows, heights[plainRow] != nil { plainRow += 1 }
+            let measuredBase = plainRow < table.numberOfRows ? table.rect(ofRow: plainRow).height : baseHeight
+            let measured = heights.keys.filter { $0 < table.numberOfRows }.reduce(into: [Int: CGFloat]()) {
+                $0[$1] = table.rect(ofRow: $1).height
+            }
+            minimap?.update(results: workspace.results, rules: workspace.rules, selectedRow: workspace.selectedPosition,
+                            baseHeight: measuredBase, heights: measured)
+            updateMinimapViewport()
+        }
+
+        func updateMinimapViewport() {
+            guard let table, let scroll = table.enclosingScrollView,
+                  table.numberOfRows > 0 else {
+                minimap?.updateViewport(top: 0, height: 0, extent: 0)
+                return
+            }
+            minimap?.updateViewport(top: scroll.contentView.bounds.minY, height: scroll.contentView.bounds.height,
+                                    extent: table.bounds.height)
+        }
+
+        func navigateMinimap(to fraction: Double) {
+            guard let table, let scroll = table.enclosingScrollView, table.numberOfRows > 0 else { return }
+            let clip = scroll.contentView
+            let y = max(0, table.bounds.height - clip.bounds.height) * min(1, max(0, fraction))
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
+            scroll.reflectScrolledClipView(clip)
+            updateMinimapViewport()
+        }
+
+        func jumpMinimap(to row: Int) {
+            guard let table, let scroll = table.enclosingScrollView, row >= 0, row < table.numberOfRows else { return }
+            let clip = scroll.contentView
+            let maximum = max(0, table.bounds.height - clip.bounds.height)
+            let y = min(maximum, max(0, table.rect(ofRow: row).midY - clip.bounds.height / 2))
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
+            scroll.reflectScrolledClipView(clip)
+            updateMinimapViewport()
         }
 
         @objc private func viewportDidResize(_ notification: Notification) {
             // SwiftUI applies the final scroll-view size after updateNSView.
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.workspace.follow, self.workspace.autoScroll,
+                guard let self else { return }
+                defer { self.updateMinimapViewport() }
+                self.table?.tile()
+                self.updateMinimap()
+                guard self.workspace.follow, self.workspace.autoScroll,
                       let table = self.table, table.numberOfRows > 0 else { return }
                 table.layoutSubtreeIfNeeded()
                 table.scrollRowToVisible(table.numberOfRows - 1)

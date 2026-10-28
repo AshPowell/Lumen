@@ -471,6 +471,7 @@ struct LogWorkspace: View {
                     }
                     Spacer(minLength: 0)
                     IconButton(symbol: "chart.bar.xaxis", help: workspace.timelineVisible ? "Hide the timeline chart to give the log more space (⇧⌘T). Your date filter stays active." : "Show the timeline chart (⇧⌘T).", active: workspace.timelineVisible, label: "Timeline") { workspace.timelineVisible.toggle() }
+                    IconButton(symbol: "sidebar.right", help: workspace.minimapVisible ? "Hide the log minimap (⇧⌘M)." : "Show the draggable log minimap with search and highlight positions (⇧⌘M).", active: workspace.minimapVisible, label: "Minimap") { workspace.minimapVisible.toggle() }
                     if !workspace.selectedLevels.isEmpty || workspace.dateEnabled || workspace.bookmarksOnly {
                         Button("Reset") { workspace.resetFilters() }.font(.system(size: 10)).buttonStyle(.plain).foregroundStyle(Palette.muted)
                     }
@@ -690,7 +691,11 @@ struct StatusBar: View {
                 Text(workspace.active == nil ? "Ready when you are" : "\(Format.count(Int(workspace.summary?.lines ?? 0))) lines indexed")
             }
             Spacer()
-            if let summary = workspace.summary { Text("Index \(summary.index_ms) ms · Search \(summary.query_ms) ms").monospacedDigit() }
+            if let summary = workspace.summary {
+                Text(summary.encoding).help("Detected text encoding. UTF-8 is preferred; files containing invalid UTF-8 bytes are read as ISO-8859-1 (Latin-1).")
+                Text("·")
+                Text("Index \(summary.index_ms) ms · Search \(summary.query_ms) ms").monospacedDigit()
+            }
             Text("·").padding(.horizontal, 4)
             Text("Rust engine").foregroundStyle(Palette.muted.opacity(0.7))
             Text("·").padding(.horizontal, 4)
