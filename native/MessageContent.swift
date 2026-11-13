@@ -66,10 +66,17 @@ final class MessageContent: NSObject {
         return content
     }
 
+    static func cached(_ text: String) -> MessageContent? {
+        cache.object(forKey: text as NSString)
+    }
+
     private init(_ text: String) {
         source = text
         let units = Array(text.utf16)
         let original = text as NSString
+        let nonWhitespace = CharacterSet.whitespacesAndNewlines.inverted
+        let firstContent = original.rangeOfCharacter(from: nonWhitespace).location
+        let lastContent = original.rangeOfCharacter(from: nonWhitespace, options: .backwards)
         var payloads: [MessagePayload] = []
         var decodedMessage: String?
         var position = 0
@@ -106,7 +113,7 @@ final class MessageContent: NSObject {
                 // Add whitespace to the original tokens: reserialising can round
                 // numbers, reorder fields or discard duplicate object keys.
                 formatted = Self.formatJSON(Array(block.utf16))
-                if formatted != nil, text.trimmingCharacters(in: .whitespacesAndNewlines) == block,
+                if formatted != nil, start == firstContent, end == NSMaxRange(lastContent),
                    let values = object as? [String: Any] {
                     decodedMessage = values["message"] as? String ?? values["msg"] as? String
                 }
@@ -160,6 +167,7 @@ final class MessageContent: NSObject {
 
     private static func formatJSON(_ units: [UInt16]) -> String? {
         var output: [UInt16] = []
+        output.reserveCapacity(min(outputLimit, units.count + units.count / 2))
         var depth = 0
         var quoted = false
         var escaped = false

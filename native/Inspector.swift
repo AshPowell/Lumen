@@ -13,11 +13,16 @@ final class EntryInspection: ObservableObject {
     let key: Key
     let url: URL
     @Published var row: LogRow
+    @Published var results: LogResults
+    @Published var findRequest: UUID?
+    @Published var openingSearch: EntrySearch?
 
-    init(key: Key, url: URL, row: LogRow) {
+    init(key: Key, url: URL, row: LogRow, results: LogResults) {
         self.key = key
         self.url = url
         self.row = row
+        self.results = results
+        openingSearch = results.openingSearch()
     }
 }
 
@@ -48,9 +53,17 @@ final class EntryInspectorWindowController: NSWindowController, NSWindowDelegate
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func copyEntry() { workspace.copyEntry(inspection.row) }
+    func copyEntry() {
+        if inspection.row.time_group, let position = inspection.results.position(forEntryID: inspection.row.id) {
+            workspace.copyEntries(results: inspection.results, positions: IndexSet(integer: position))
+        } else { workspace.copyEntry(inspection.row) }
+    }
     func toggleBookmark() {
         workspace.toggleBookmark(inspection.row.id, documentID: inspection.key.documentID, contentID: inspection.key.contentID)
+    }
+    func find() { inspection.findRequest = UUID() }
+    func findNext(backwards: Bool = false) {
+        guard let window, DetailText.performFind(backwards ? .previousMatch : .nextMatch, in: window) else { find(); return }
     }
     func windowWillClose(_ notification: Notification) {
         onClose?()
@@ -75,7 +88,11 @@ private struct EntryInspectorWindow: View {
                 IconButton(symbol: "textformat.size.smaller", help: "Make log and inspector text smaller. Current size: \(Int(workspace.fontSize)) points.") { workspace.fontSize = max(11, workspace.fontSize - 1) }
                 IconButton(symbol: "textformat.size.larger", help: "Make log and inspector text larger. Current size: \(Int(workspace.fontSize)) points.") { workspace.fontSize = min(19, workspace.fontSize + 1) }
             }.padding(.horizontal, 20).padding(.vertical, 14).background(.bar)
-            EntryDetail(workspace: workspace, row: inspection.row, inspection: inspection)
+            if inspection.row.time_group {
+                TimeGroupDetail(workspace: workspace, row: inspection.row, results: inspection.results, url: inspection.url, inspection: inspection, windowFindRequest: inspection.findRequest, openingSearch: inspection.openingSearch)
+            } else {
+                EntryDetail(workspace: workspace, row: inspection.row, inspection: inspection, windowFindRequest: inspection.findRequest, openingSearch: inspection.openingSearch)
+            }
             HStack {
                 Text("This entry stays open while you browse the log.")
                 Spacer()
@@ -98,7 +115,12 @@ struct Inspector: View {
     var body: some View {
         Group {
             if let row = workspace.selectedRow {
-                EntryDetail(workspace: workspace, row: row).id("\(workspace.activeID?.uuidString ?? "")-\(row.id)-\(workspace.highlightRevealID)")
+                if row.time_group, let results = workspace.results {
+                    TimeGroupDetail(workspace: workspace, row: row, results: results, url: workspace.active?.url, position: workspace.selectedPosition)
+                        .id("\(workspace.activeID?.uuidString ?? "")-\(row.id)")
+                } else {
+                    EntryDetail(workspace: workspace, row: row).id("\(workspace.activeID?.uuidString ?? "")-\(row.id)-\(workspace.highlightRevealID)")
+                }
             } else {
                 VStack(spacing: 12) {
                     Image(systemName: "text.magnifyingglass").font(.system(size: 25)).foregroundStyle(Palette.muted)
@@ -111,10 +133,100 @@ struct Inspector: View {
     }
 }
 
+private struct TimeGroupDetail: View {
+    @ObservedObject var workspace: Workspace
+    let row: LogRow
+    let results: LogResults
+    let url: URL?
+    var position: Int? = nil
+    var inspection: EntryInspection? = nil
+    var windowFindRequest: UUID? = nil
+    var openingSearch: EntrySearch? = nil
+    @InspectorState private var page: TimeGroupPage?
+    @InspectorState private var start = 0
+    @InspectorState private var previous: [Int] = []
+    @InspectorState private var pretty = true
+    @InspectorState private var error: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Label("\(Format.count(row.group_count)) entries", systemImage: "rectangle.stack")
+                    .font(.system(size: 12, weight: .semibold))
+                Text("\(row.day) · \(row.time)").font(.system(size: 11)).foregroundStyle(Palette.muted)
+                Spacer(minLength: 0)
+                IconButton(symbol: "magnifyingglass", help: "Search this group and highlight matching text (⌘F).", label: "Find in entries") { requestFind() }
+                if let position {
+                    IconButton(symbol: "arrow.up.left.and.arrow.down.right", help: "Open all entries at this timestamp in a separate window.", label: "Open in window") {
+                        workspace.openEntryWindow(position)
+                    }
+                }
+                IconButton(symbol: "doc.on.doc", help: "Copy every entry in this time group in its original form, without the reading separators.", label: "Copy all entries") {
+                    if let position = results.position(forEntryID: row.id) {
+                        workspace.copyEntries(results: results, positions: IndexSet(integer: position))
+                    }
+                }
+            }.padding(.horizontal, 20).frame(height: 47)
+            HStack {
+                if let page {
+                    Text(page.start == 0 && page.next == nil ? "All entries · in file order · ms from first entry" : "Entries \(Format.count(page.start + 1))–\(Format.count(page.end)) of \(Format.count(page.total)) · ms from first entry")
+                        .font(.system(size: 11)).foregroundStyle(Palette.muted)
+                    if !previous.isEmpty || page.next != nil {
+                        Button("Previous entries") {
+                            if let value = previous.popLast() { start = value }
+                        }.disabled(previous.isEmpty)
+                        Button("Next entries") {
+                            if let next = page.next { previous.append(start); start = next }
+                        }.disabled(page.next == nil)
+                    }
+                }
+                Spacer()
+                Toggle("Format JSON / XML", isOn: $pretty).toggleStyle(.checkbox).font(.system(size: 11))
+            }.padding(.horizontal, 20).padding(.bottom, 10)
+            Divider()
+            if let error {
+                Text(error).foregroundStyle(Palette.level("ERROR")).padding(20).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let page {
+                DetailText(row: row, rules: workspace.rules, pretty: pretty, contentOverride: page.text,
+                           fontSize: workspace.fontSize, appearanceToken: workspace.appearance.rawValue,
+                           entrySeparators: true,
+                           findRequest: inspection == nil ? workspace.entryFindRequest : windowFindRequest,
+                           openingSearch: openingSearch, showRawForSearch: { pretty = false },
+                           openSource: { workspace.openSource($0, relativeTo: url) })
+                    .id("\(row.id)-\(start)")
+            } else {
+                ProgressView("Loading entries…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }.foregroundStyle(Palette.readingText).background(Palette.readingBackground)
+            .task(id: "\(ObjectIdentifier(results))-\(start)") {
+                if page?.start != start { page = nil }
+                error = nil
+                let id = row.id
+                let offset = start < row.group_count ? start : 0
+                if offset != start { start = offset; previous.removeAll() }
+                let loaded = await Task.detached(priority: .userInitiated) {
+                    Result { try results.timeGroupPage(id: id, start: offset) }
+                }.value
+                guard !Task.isCancelled else { return }
+                switch loaded {
+                case .success(let value): page = value
+                case .failure(let failure): error = failure.localizedDescription
+                }
+            }
+    }
+
+    private func requestFind() {
+        if let inspection { inspection.findRequest = UUID() }
+        else { workspace.entryFindRequest = UUID() }
+    }
+}
+
 private struct EntryDetail: View {
     @ObservedObject var workspace: Workspace
     let row: LogRow
     var inspection: EntryInspection? = nil
+    var windowFindRequest: UUID? = nil
+    var openingSearch: EntrySearch? = nil
     @InspectorState private var tab = "Overview"
     @InspectorState private var chain = 0
     @InspectorState private var applicationOnly = true
@@ -124,19 +236,30 @@ private struct EntryDetail: View {
     @InspectorState private var decodedContent: MessageContent?
     @InspectorState private var highlightRule: Int?
 
-    init(workspace: Workspace, row: LogRow, inspection: EntryInspection? = nil) {
+    init(workspace: Workspace, row: LogRow, inspection: EntryInspection? = nil, windowFindRequest: UUID? = nil, openingSearch: EntrySearch? = nil) {
         self.workspace = workspace
         self.row = row
         self.inspection = inspection
+        self.windowFindRequest = windowFindRequest
+        self.openingSearch = openingSearch
         let initial = row.preferredExceptionIndex
-        _tab = InspectorState(initialValue: row.bytes > 262_144 && row.exceptions.isEmpty && row.match_previews.isEmpty ? "Message" : "Overview")
+        _tab = InspectorState(initialValue: openingSearch != nil || row.bytes > 262_144 && row.exceptions.isEmpty && row.match_previews.isEmpty ? "Message" : "Overview")
+        _messageOnly = InspectorState(initialValue: openingSearch == nil)
         _chain = InspectorState(initialValue: initial)
         _applicationOnly = InspectorState(initialValue: row.exceptions.indices.contains(initial) && row.exceptions[initial].hasProjectFrames)
+        let cached = MessageContent.cached(row.raw)
+        _entryContent = InspectorState(initialValue: cached)
+        _decodedContent = InspectorState(initialValue: (row.message_body ?? cached?.decodedMessage).flatMap { MessageContent.cached($0) })
     }
 
     private var content: MessageContent? {
         if messageOnly, let decodedContent { return decodedContent }
         return entryContent
+    }
+    private var findRequest: UUID? { inspection == nil ? workspace.entryFindRequest : windowFindRequest }
+    private func requestFind() {
+        if let inspection { inspection.findRequest = UUID() }
+        else { workspace.entryFindRequest = UUID() }
     }
 
     private var messagePreview: String { MessageContent.read(String(row.message.prefix(4096))).readableText }
@@ -161,6 +284,7 @@ private struct EntryDetail: View {
                 Text("Lines \(row.line)–\(row.line + row.lines - 1)").font(.system(size: 10, design: .monospaced)).foregroundStyle(Palette.muted)
                 if let channel = row.channel { Text(channel).font(.system(size: 11)).foregroundStyle(Palette.muted) }
                 Spacer(minLength: 0)
+                IconButton(symbol: "magnifyingglass", help: "Search the current text view and highlight matching text (⌘F). From Overview or Stack trace, opens the complete Message view.", label: "Find in entry") { requestFind() }
                 if inspection == nil, let position = workspace.selectedPosition {
                     IconButton(symbol: "arrow.up.left.and.arrow.down.right", help: "Open this entry in a separate, resizable inspector window. Double-clicking a log entry does the same (⌥⌘↩).", label: "Open in window") { workspace.openEntryWindow(position) }
                 }
@@ -200,13 +324,13 @@ private struct EntryDetail: View {
                             .help("Indent recognised JSON and XML blocks, keeping the surrounding text. Turn off to see the message with its original spacing. Copy Entry and Raw always use the original log text.")
                     }.padding(.horizontal, 20).padding(.top, 11)
                     if let content {
-                        DetailText(row: row, rules: workspace.rules, pretty: pretty, contentOverride: content.source, fontSize: workspace.fontSize, appearanceToken: workspace.appearance.rawValue, initialHighlightRule: highlightRule, openSource: openSource)
+                        DetailText(row: row, rules: workspace.rules, pretty: pretty, contentOverride: content.source, fontSize: workspace.fontSize, appearanceToken: workspace.appearance.rawValue, initialHighlightRule: highlightRule, findRequest: findRequest, preparedContent: content, openingSearch: openingSearch, showRawForSearch: { tab = "Raw" }, openSource: openSource)
                     } else {
                         ProgressView("Preparing message…").frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
             case "Context":
-                DetailText(row: row, rules: workspace.rules, pretty: false, contentOverride: row.context_json ?? "No structured context was found in this entry.", fontSize: workspace.fontSize, appearanceToken: workspace.appearance.rawValue, openSource: openSource)
+                DetailText(row: row, rules: workspace.rules, pretty: false, contentOverride: row.context_json ?? "No structured context was found in this entry.", fontSize: workspace.fontSize, appearanceToken: workspace.appearance.rawValue, findRequest: findRequest, openingSearch: openingSearch, openSource: openSource)
             case "Raw":
                 VStack(spacing: 0) {
                     HStack {
@@ -214,7 +338,7 @@ private struct EntryDetail: View {
                         Spacer()
                         Text("Original text").font(.system(size: 10)).foregroundStyle(Palette.muted)
                     }.padding(.horizontal, 20).padding(.top, 11)
-                    DetailText(row: row, rules: workspace.rules, pretty: false, fontSize: workspace.fontSize, appearanceToken: workspace.appearance.rawValue, openSource: openSource)
+                    DetailText(row: row, rules: workspace.rules, pretty: false, fontSize: workspace.fontSize, appearanceToken: workspace.appearance.rawValue, findRequest: findRequest, openingSearch: openingSearch, openSource: openSource)
                 }
             default: overview
             }
@@ -223,6 +347,15 @@ private struct EntryDetail: View {
                     .font(.system(size: 11)).foregroundStyle(Palette.level("WARN")).padding(12)
             }
         }.foregroundStyle(Palette.readingText).background(Palette.readingBackground)
+            .onChange(of: openingSearch?.id) { _, id in
+                if id != nil { messageOnly = false; tab = "Message"; highlightRule = nil }
+            }
+            .onChange(of: findRequest) { _, request in
+                if request != nil, tab == "Overview" || tab == "Stack trace" {
+                    messageOnly = false
+                    tab = "Message"
+                }
+            }
             .environment(\.openURL, OpenURLAction { url in
                 guard let location = SourceLocation(link: url) else { return .systemAction }
                 openSource(location)
@@ -231,6 +364,11 @@ private struct EntryDetail: View {
             .task(id: row.raw) {
                 let raw = row.raw
                 let message = row.message_body
+                if let message {
+                    let decoded = await Task.detached(priority: .userInitiated) { MessageContent.read(message) }.value
+                    guard !Task.isCancelled else { return }
+                    decodedContent = decoded
+                }
                 let prepared = await Task.detached(priority: .userInitiated) {
                     let entry = MessageContent.read(raw)
                     let decoded = (message ?? entry.decodedMessage).map { MessageContent.read($0) }

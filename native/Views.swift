@@ -365,10 +365,23 @@ private struct LogEntryList: View {
             HStack(spacing: 0) {
                 Text("LINE").frame(width: LogColumns.lineRight, alignment: .trailing)
                 Spacer().frame(width: LogColumns.timeX - LogColumns.lineRight)
-                Text("TIME").frame(width: LogColumns.levelX - LogColumns.timeX, alignment: .leading)
+                Text("DATE & TIME").frame(width: LogColumns.levelX - LogColumns.timeX, alignment: .leading)
                 Text("LEVEL").frame(width: LogColumns.levelWidth, alignment: .center)
                 Spacer().frame(width: LogColumns.messageX - LogColumns.levelX - LogColumns.levelWidth)
                 Text("MESSAGE").frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 12) {
+                    Toggle("Merge same second", isOn: Binding(get: { workspace.mergeSameTime }, set: workspace.setMergeSameTime))
+                        .toggleStyle(.checkbox)
+                        .help("Merge all entries within the same second into one row, ignoring milliseconds. Open its count badge or double-click to read all entries together, with each exact time and millisecond difference from the first entry. Entries without recognised timestamps stay separate. Your choice is saved.")
+                    if !workspace.mergeSameTime {
+                        Button("Group all") { workspace.setAllGroups(expanded: false) }
+                            .disabled(workspace.summary.map { $0.groups == $0.collapsed_groups } ?? true)
+                            .help("Group identical entries at the same date and time into one row with a count badge. Milliseconds, message, level, context and stack trace must match. Entries without a recognised timestamp stay separate.")
+                        Button("Expand all") { workspace.setAllGroups(expanded: true) }
+                            .disabled(workspace.summary?.collapsed_groups == 0 || workspace.summary == nil)
+                            .help("Show each group’s occurrences together beneath its header, with their original timestamps. Click the count badge again to collapse a group.")
+                    }
+                }.buttonStyle(.borderless).font(.system(size: 10, weight: .medium)).tracking(0).padding(.trailing, 16)
                 Button { workspace.expanded.removeAll() } label: { Image(systemName: "rectangle.compress.vertical") }
                     .buttonStyle(.plain).help("Collapse every expanded stack-trace preview in the list. The entry-details pane stays open.").padding(.trailing, 16)
             }.font(.system(size: 8, weight: .medium, design: .monospaced)).tracking(0.8)
@@ -385,7 +398,10 @@ private struct LogEntryList: View {
                 }
             }
             HStack {
-                Text("\(Format.count(workspace.summary?.visible ?? 0)) of \(Format.count(workspace.summary?.total ?? 0)) entries")
+                Text("\(Format.count(workspace.summary?.filtered ?? 0)) of \(Format.count(workspace.summary?.total ?? 0)) entries")
+                if let summary = workspace.summary, summary.visible < summary.filtered {
+                    Text("· \(Format.count(summary.visible)) rows")
+                }
                 if workspace.autoScroll {
                     IconButton(symbol: "arrow.down.to.line", help: "Auto-scroll is on. Clicking an entry or scrolling up holds your reading position while live updates continue. You can also turn it off here (⇧⌘A).", active: true, label: "Auto-scroll") { workspace.autoScroll = false }
                 } else {
@@ -705,7 +721,7 @@ struct StatusBar: View {
             }
             Spacer()
             if !workspace.selectedPositions.isEmpty {
-                Text("\(Format.count(workspace.selectedPositions.count)) selected")
+                Text("\(Format.count(workspace.selectedPositions.count)) \(workspace.selectedPositions.count == 1 ? "row" : "rows") selected")
             }
             if let summary = workspace.summary {
                 if summary.gzip {

@@ -4,9 +4,11 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fs::{File, Metadata};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -26,6 +28,7 @@ struct Entry {
     lines: u64,
     timestamp: Option<i64>,
     level: Option<usize>,
+    group_hash: OnceLock<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -256,20 +259,35 @@ struct Query {
     from: Option<i64>,
     to: Option<i64>,
     bookmarks: Option<Vec<usize>>,
+    group_duplicates: bool,
+    merge_same_time: bool,
+    groups_expanded: bool,
+    expanded_groups: Vec<usize>,
 }
 
+#[derive(Clone)]
 struct Results {
     index: Arc<Index>,
     ids: Vec<usize>,
+    visible: Vec<usize>,
+    positions: Vec<usize>,
+    group_heads: Vec<usize>,
+    group_counts: Vec<usize>,
+    group_ordinals: Vec<usize>,
+    open_groups: HashSet<usize>,
+    merge_same_time: bool,
     matches: Vec<usize>,
+    group_matching_rules: HashMap<usize, Vec<usize>>,
     highlight_locations: Vec<(usize, Vec<HighlightLocation>)>,
     rules: Vec<(usize, Regex)>,
     rule_counts: Vec<usize>,
     elapsed_ms: u128,
     minimap: Vec<MinimapBin>,
     search: Option<Regex>,
+    rule_colours: Vec<usize>,
 }
 
+#[derive(Clone)]
 struct HighlightLocation {
     rule: usize,
     line: u64,
@@ -729,6 +747,7 @@ fn build_index_encoded(
                 lines: 1,
                 timestamp,
                 level,
+                group_hash: OnceLock::new(),
             });
         } else if let Some(last) = entries.last_mut() {
             last.length += length;
@@ -822,6 +841,265 @@ fn compile_rules(rules: &[Rule]) -> Result<Vec<(usize, Regex)>, String> {
         .collect()
 }
 
+fn json_timestamp_range(text: &str, key: &str) -> Option<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut at = 0;
+    let mut found = None;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b'"' => {
+                let start = at;
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'"' {
+                    if bytes[at] == b'\\' {
+                        at += 1;
+                    }
+                    at += 1;
+                }
+                if at >= bytes.len() {
+                    break;
+                }
+                let mut next = at + 1;
+                while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                    next += 1;
+                }
+                if depth == 1
+                    && bytes.get(next) == Some(&b':')
+                    && serde_json::from_str::<String>(&text[start..=at])
+                        .ok()
+                        .as_deref()
+                        == Some(key)
+                {
+                    next += 1;
+                    while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                        next += 1;
+                    }
+                    if bytes.get(next) == Some(&b'"') {
+                        // Timestamp strings accepted by parse_date contain no
+                        // escaped quotes. Preserve all surrounding JSON tokens.
+                        let end = text[next + 1..].find('"').map(|offset| next + 1 + offset)?;
+                        found = Some(next + 1..end);
+                    }
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    found
+}
+
+// Compare complete entries with only the recognised header timestamp removed.
+// Keep bodies on disk: even very large entries use bounded comparison buffers.
+fn grouping_reader<'a>(index: &'a Index, entry: &Entry) -> Result<(impl Read + 'a, u64), String> {
+    let mut end = entry.offset + entry.length;
+    let mut ending = [0; 2];
+    let amount = entry.length.min(2) as usize;
+    index
+        .file
+        .read_exact_at(&mut ending[..amount], end - amount as u64)
+        .map_err(|error| error.to_string())?;
+    for byte in ending[..amount].iter().rev() {
+        if !matches!(byte, b'\r' | b'\n') {
+            break;
+        }
+        end -= 1;
+    }
+    let mut prefix = vec![0; (end - entry.offset).min(PREVIEW_LIMIT as u64) as usize];
+    index
+        .file
+        .read_exact_at(&mut prefix, entry.offset)
+        .map_err(|error| error.to_string())?;
+    if index.encoding == Encoding::Utf8
+        && let Err(error) = std::str::from_utf8(&prefix)
+        && error.error_len().is_none()
+    {
+        prefix.truncate(error.valid_up_to());
+    }
+    let tail = entry.offset + prefix.len() as u64;
+    let first_end = prefix
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .unwrap_or(prefix.len());
+    let first = index.encoding.decode(&prefix[..first_end]);
+    let mut first = log_prefix(&first).to_string();
+    if entry.timestamp.is_some() {
+        if first.starts_with('{')
+            && let Ok(value) = serde_json::from_str::<Value>(&first)
+        {
+            if let Some(object) = value.as_object() {
+                // Match the timestamp field chosen by header(); other date
+                // fields may be event data and must remain part of identity.
+                if let Some(key) = ["timestamp", "datetime", "time", "@timestamp", "date"]
+                    .into_iter()
+                    .find(|key| {
+                        object
+                            .get(*key)
+                            .and_then(Value::as_str)
+                            .and_then(parse_date)
+                            .is_some()
+                    })
+                {
+                    if let Some(range) = json_timestamp_range(&first, key) {
+                        first.replace_range(range, "");
+                    }
+                }
+            }
+        } else if let Some(capture) = date_pattern().captures(&first) {
+            let date = capture.get(1).unwrap();
+            first.replace_range(date.range(), "");
+        } else if let Some(capture) = openvpn_pattern().captures(&first) {
+            let date = capture.name("date").unwrap();
+            first.replace_range(date.range(), "");
+        } else if let Some(start) = first.find('[')
+            && let Some(length) = first[start + 1..].find(']')
+            && parse_date(&first[start + 1..start + 1 + length]).is_some()
+        {
+            first.replace_range(start + 1..start + 1 + length, "");
+        } else if first.len() >= 15
+            && first.is_char_boundary(15)
+            && NaiveDateTime::parse_from_str(
+                &format!("{} {}", Local::now().year(), &first[..15]),
+                "%Y %b %e %H:%M:%S",
+            )
+            .is_ok()
+        {
+            first.replace_range(..15, "");
+        }
+    }
+    let mut canonical = first.into_bytes();
+    canonical.extend_from_slice(&prefix[first_end..]);
+    let length = canonical.len() as u64 + end - tail;
+    Ok((
+        Cursor::new(canonical).chain(PositionalReader {
+            file: &index.file,
+            position: tail,
+            end,
+        }),
+        length,
+    ))
+}
+
+fn grouping_hash(index: &Index, entry: &Entry) -> Result<u64, String> {
+    if let Some(hash) = entry.group_hash.get() {
+        return Ok(*hash);
+    }
+    let (mut reader, mut remaining) = grouping_reader(index, entry)?;
+    let mut hash = DefaultHasher::new();
+    let mut buffer = [0; 8192];
+    // Fixed chunks ensure hashing is independent of timestamp/header length.
+    while remaining > 0 {
+        let amount = remaining.min(buffer.len() as u64) as usize;
+        reader
+            .read_exact(&mut buffer[..amount])
+            .map_err(|error| error.to_string())?;
+        hash.write(&buffer[..amount]);
+        remaining -= amount as u64;
+    }
+    let hash = hash.finish();
+    let _ = entry.group_hash.set(hash);
+    Ok(hash)
+}
+
+fn identical_entries(index: &Index, left: usize, right: usize) -> Result<bool, String> {
+    let left = &index.entries[left];
+    let right = &index.entries[right];
+    if left.timestamp.is_none() || left.timestamp != right.timestamp || left.level != right.level {
+        return Ok(false);
+    }
+    let (mut left, length) = grouping_reader(index, left)?;
+    let (mut right, other_length) = grouping_reader(index, right)?;
+    if length != other_length {
+        return Ok(false);
+    }
+    let mut remaining = length;
+    let mut a = [0; 8192];
+    let mut b = [0; 8192];
+    while remaining > 0 {
+        let amount = remaining.min(a.len() as u64) as usize;
+        left.read_exact(&mut a[..amount])
+            .map_err(|error| error.to_string())?;
+        right
+            .read_exact(&mut b[..amount])
+            .map_err(|error| error.to_string())?;
+        if a[..amount] != b[..amount] {
+            return Ok(false);
+        }
+        remaining -= amount as u64;
+    }
+    Ok(true)
+}
+
+impl Results {
+    fn arrange_groups(&mut self, all_expanded: bool, toggled: &[usize]) {
+        let toggled: HashSet<usize> = toggled.iter().copied().collect();
+        self.open_groups = self
+            .ids
+            .iter()
+            .enumerate()
+            .filter_map(|(position, id)| {
+                (self.group_counts[position] > 1 && (all_expanded != toggled.contains(id)))
+                    .then_some(*id)
+            })
+            .collect();
+        let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (position, head) in self.group_heads.iter().enumerate() {
+            if position != *head && self.open_groups.contains(&self.ids[*head]) {
+                children.entry(*head).or_default().push(position);
+            }
+        }
+        self.visible.clear();
+        for (position, head) in self.group_heads.iter().enumerate() {
+            if position == *head {
+                self.visible.push(position);
+                if let Some(children) = children.get(head) {
+                    self.visible.extend(children);
+                }
+            }
+        }
+        self.positions = vec![0; self.ids.len()];
+        for (row, position) in self.visible.iter().enumerate() {
+            self.positions[*position] = row;
+        }
+        for (position, head) in self.group_heads.iter().enumerate() {
+            if !self.open_groups.contains(&self.ids[*head]) {
+                self.positions[position] = self.positions[*head];
+            }
+        }
+        self.matches = if self.search.is_some() {
+            (0..self.visible.len()).collect()
+        } else {
+            self.highlight_locations
+                .iter()
+                .map(|(position, _)| self.positions[*position])
+                .collect()
+        };
+        self.matches.sort_unstable();
+        self.matches.dedup();
+        // Positions follow displayed entries, including matches in collapsed bodies.
+        // Short logs have one bucket per row; large logs keep a bounded overview.
+        self.minimap = vec![MinimapBin::default(); self.visible.len().min(MINIMAP_BINS)];
+        for (position, hits) in &self.highlight_locations {
+            let bin = minimap_bin(
+                self.positions[*position],
+                self.visible.len(),
+                self.minimap.len(),
+            );
+            for hit in hits {
+                self.minimap[bin].highlights |= 1 << (self.rule_colours[hit.rule] % 6);
+            }
+        }
+        if self.search.is_some() {
+            for bin in &mut self.minimap {
+                bin.search = true;
+            }
+        }
+    }
+}
+
 fn run_query(index: Arc<Index>, query: Query) -> Result<Results, String> {
     let started = Instant::now();
     let rules = compile_rules(&query.rules)?;
@@ -835,10 +1113,8 @@ fn run_query(index: Arc<Index>, query: Query) -> Result<Results, String> {
         )?)
     };
     let mut ids = Vec::new();
-    let mut matches = Vec::new();
     let mut highlight_locations = Vec::new();
     let mut rule_counts = vec![0; query.rules.len()];
-    let mut search_matches = Vec::new();
     let bookmarks = query
         .bookmarks
         .map(|values| values.into_iter().collect::<std::collections::HashSet<_>>());
@@ -938,41 +1214,97 @@ fn run_query(index: Arc<Index>, query: Query) -> Result<Results, String> {
         {
             continue;
         }
-        if any || search_hit {
-            matches.push(ids.len());
-        }
         if any {
             highlight_locations.push((ids.len(), hits));
         }
-        if search_hit {
-            search_matches.push(ids.len());
-        }
         ids.push(id);
     }
-    // Positions follow displayed entries, including matches in collapsed bodies.
-    // Short logs have one bucket per row; large logs keep a bounded overview.
-    let mut minimap = vec![MinimapBin::default(); ids.len().min(MINIMAP_BINS)];
-    for (position, hits) in &highlight_locations {
-        let bin = minimap_bin(*position, ids.len(), minimap.len());
-        for hit in hits {
-            minimap[bin].highlights |= 1 << (query.rules[hit.rule].colour % 6);
+    let mut group_heads: Vec<usize> = (0..ids.len()).collect();
+    let mut group_counts = vec![1; ids.len()];
+    let mut group_ordinals = vec![1; ids.len()];
+    if query.merge_same_time {
+        let mut heads: HashMap<i64, usize> = HashMap::new();
+        for (position, id) in ids.iter().enumerate() {
+            let Some(timestamp) = index.entries[*id].timestamp else {
+                continue;
+            };
+            let head = *heads.entry(timestamp.div_euclid(1000)).or_insert(position);
+            if position != head {
+                group_heads[position] = head;
+                group_counts[head] += 1;
+                group_ordinals[position] = group_counts[head];
+            }
+        }
+    } else if query.group_duplicates {
+        let mut candidates: HashMap<(i64, u64), Vec<usize>> = HashMap::new();
+        for (position, id) in ids.iter().enumerate() {
+            let Some(timestamp) = index.entries[*id].timestamp else {
+                continue;
+            };
+            let hash = grouping_hash(&index, &index.entries[*id])?;
+            let bucket = candidates.entry((timestamp, hash)).or_default();
+            let mut head = None;
+            for candidate in bucket.iter() {
+                // Hashes narrow the search; full comparison prevents collisions
+                // from ever hiding different messages, contexts or stack traces.
+                if identical_entries(&index, ids[*candidate], *id)? {
+                    head = Some(*candidate);
+                    break;
+                }
+            }
+            if let Some(head) = head {
+                group_heads[position] = head;
+                group_counts[head] += 1;
+                group_ordinals[position] = group_counts[head];
+            } else {
+                bucket.push(position);
+            }
         }
     }
-    for position in search_matches {
-        let bin = minimap_bin(position, ids.len(), minimap.len());
-        minimap[bin].search = true;
+    let mut group_matching_rules: HashMap<usize, Vec<usize>> = HashMap::new();
+    if query.merge_same_time {
+        for (position, hits) in &highlight_locations {
+            let rules = group_matching_rules
+                .entry(group_heads[*position])
+                .or_default();
+            for hit in hits {
+                if !rules.contains(&hit.rule) {
+                    rules.push(hit.rule);
+                }
+            }
+            rules.sort_unstable();
+        }
     }
-    Ok(Results {
+    let mut results = Results {
         index,
         ids,
-        matches,
+        visible: Vec::new(),
+        positions: Vec::new(),
+        group_heads,
+        group_counts,
+        group_ordinals,
+        open_groups: HashSet::new(),
+        merge_same_time: query.merge_same_time,
+        matches: Vec::new(),
+        group_matching_rules,
         highlight_locations,
         rules,
         rule_counts,
-        elapsed_ms: started.elapsed().as_millis(),
-        minimap,
+        elapsed_ms: 0,
+        minimap: Vec::new(),
         search,
-    })
+        rule_colours: query.rules.iter().map(|rule| rule.colour).collect(),
+    };
+    results.arrange_groups(
+        !query.merge_same_time && query.groups_expanded,
+        if query.merge_same_time {
+            &[]
+        } else {
+            &query.expanded_groups
+        },
+    );
+    results.elapsed_ms = started.elapsed().as_millis();
+    Ok(results)
 }
 
 fn summary(results: &Results) -> Value {
@@ -1007,7 +1339,9 @@ fn summary(results: &Results) -> Value {
     }
     json!({"path": index.path, "bytes": index.metadata.len(), "source_bytes": index.source_metadata.len(),
         "gzip": index.gzip, "total": index.entries.len(),
-        "lines": index.line_count, "visible": results.ids.len(), "matches": results.matches,
+        "lines": index.line_count, "visible": results.visible.len(), "filtered": results.ids.len(), "matches": results.matches,
+        "latest_position":results.positions.last(),
+        "groups": results.group_counts.iter().filter(|count| **count > 1).count(), "collapsed_groups": results.group_counts.iter().enumerate().filter(|(position, count)| **count > 1 && !results.open_groups.contains(&results.ids[*position])).count(),
         "rule_counts": results.rule_counts, "levels": levels, "from": minimum, "to": maximum,
         "bins": bins, "minimap": results.minimap, "encoding": index.encoding.name(),
         "index_ms": index.elapsed_ms, "query_ms": results.elapsed_ms,
@@ -1019,6 +1353,31 @@ struct Highlight {
     start: usize,
     length: usize,
     rule: usize,
+}
+
+#[derive(Serialize)]
+struct SearchMatch {
+    start: usize,
+    length: usize,
+}
+
+fn search_matches(pattern: Option<&Regex>, text: &str, limit: usize) -> Vec<SearchMatch> {
+    let Some(pattern) = pattern else {
+        return Vec::new();
+    };
+    let mut matches = Vec::new();
+    let mut previous_end = 0;
+    let mut utf16_offset = 0;
+    for found in pattern.find_iter(text).take(limit) {
+        let start = utf16_offset + text[previous_end..found.start()].encode_utf16().count();
+        let length = text[found.start()..found.end()].encode_utf16().count();
+        if length > 0 {
+            matches.push(SearchMatch { start, length });
+        }
+        previous_end = found.end();
+        utf16_offset = start + length;
+    }
+    matches
 }
 
 fn text_highlights(results: &Results, text: &str) -> Vec<Highlight> {
@@ -1323,7 +1682,9 @@ fn row_with_limit(
     detail: bool,
     preview_limit: usize,
 ) -> Result<Value, String> {
+    let at = *results.visible.get(at).ok_or("Entry no longer available")?;
     let id = *results.ids.get(at).ok_or("Entry no longer available")?;
+    let head = results.group_heads[at];
     let entry = &results.index.entries[id];
     let limit = if detail { DETAIL_LIMIT } else { preview_limit };
     let raw = read_entry(&results.index, entry, limit)?;
@@ -1437,10 +1798,17 @@ fn row_with_limit(
         .as_ref()
         .map(|value| serde_json::to_string_pretty(value).unwrap_or_default());
     let highlights = text_highlights(results, target);
-    let matching_rules: Vec<usize> = entry_highlights(results, at)
-        .iter()
-        .map(|hit| hit.rule)
-        .collect();
+    let search_matches = search_matches(results.search.as_ref(), &message, 1000);
+    let matching_rules: Vec<usize> = results
+        .group_matching_rules
+        .get(&head)
+        .cloned()
+        .unwrap_or_else(|| {
+            entry_highlights(results, at)
+                .iter()
+                .map(|hit| hit.rule)
+                .collect()
+        });
     let match_previews = if detail {
         highlight_previews(results, at, entry)?
     } else {
@@ -1448,10 +1816,11 @@ fn row_with_limit(
     };
     Ok(
         json!({"id":id,"line":entry.line,"lines":entry.lines,"timestamp":entry.timestamp,
+        "group_id":results.ids[head],"group_count":results.group_counts[head],"group_expanded":results.open_groups.contains(&results.ids[head]),"group_ordinal":results.group_ordinals[at],"time_group":results.merge_same_time && results.group_counts[head] > 1,
         "level":original_level.unwrap_or_else(|| entry.level.map(|level| LEVELS[level]).unwrap_or("TEXT").to_string()), "message":message,
         "channel":channel,"context":context,"context_json":context_json,"exceptions":exceptions,"message_body":message_body,
         "raw":if detail { raw.as_str() } else { "" }, "export_header":export_header, "preview":raw.lines().skip(1).take(8).collect::<Vec<_>>().join("\n"),
-        "bytes":entry.length,"truncated":entry.length > limit as u64,"highlights":highlights,
+        "bytes":entry.length,"truncated":entry.length > limit as u64,"highlights":highlights,"search_matches":search_matches,
         "matching_rules":matching_rules,"match_previews":match_previews}),
     )
 }
@@ -1556,6 +1925,255 @@ pub unsafe extern "C" fn lumen_summary(handle: *const c_void) -> *mut c_char {
 }
 
 /// # Safety
+/// `handle` must be live results and `text` a valid NUL-terminated UTF-8 string.
+/// Reuse the original search and physical-line semantics in a detail reader.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_search_text(
+    handle: *const c_void,
+    text: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() {
+        return owned_json(json!([]));
+    }
+    let results = unsafe { &*handle.cast::<Results>() };
+    let Ok(text) = (unsafe { input(text) }) else {
+        return owned_json(json!([]));
+    };
+    let mut matches = Vec::new();
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if matches.len() >= 1000 {
+            break;
+        }
+        for mut found in search_matches(results.search.as_ref(), line, 1000 - matches.len()) {
+            found.start += offset;
+            matches.push(found);
+        }
+        offset += line.encode_utf16().count();
+    }
+    owned_json(json!(matches))
+}
+
+/// # Safety
+/// `handle` must be live results, `config` a NUL-terminated query and non-null
+/// `error` writable. Regroup immutable search results without reading the file.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_regroup(
+    handle: *const c_void,
+    config: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut c_void {
+    if handle.is_null() {
+        return std::ptr::null_mut();
+    }
+    let started = Instant::now();
+    let result = unsafe { input(config) }
+        .and_then(|text| serde_json::from_str::<Query>(text).map_err(|error| error.to_string()));
+    match result {
+        Ok(query) => {
+            let mut results = unsafe { &*handle.cast::<Results>() }.clone();
+            if results.merge_same_time != query.merge_same_time {
+                unsafe {
+                    fail(error, "Changing the merge mode requires a new query".into());
+                }
+                return std::ptr::null_mut();
+            }
+            results.arrange_groups(
+                !query.merge_same_time && query.groups_expanded,
+                if query.merge_same_time {
+                    &[]
+                } else {
+                    &query.expanded_groups
+                },
+            );
+            results.elapsed_ms = started.elapsed().as_millis();
+            Box::into_raw(Box::new(results)).cast()
+        }
+        Err(message) => {
+            unsafe {
+                fail(error, message);
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `handle` must remain a live results handle until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_entry_id(handle: *const c_void, row: usize) -> usize {
+    if handle.is_null() {
+        return usize::MAX;
+    }
+    let results = unsafe { &*handle.cast::<Results>() };
+    results
+        .visible
+        .get(row)
+        .map_or(usize::MAX, |position| results.ids[*position])
+}
+
+/// # Safety
+/// `handle` must remain a live results handle until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_entry_position(handle: *const c_void, id: usize) -> usize {
+    if handle.is_null() {
+        return usize::MAX;
+    }
+    let results = unsafe { &*handle.cast::<Results>() };
+    let Ok(position) = results.ids.binary_search(&id) else {
+        return usize::MAX;
+    };
+    results.positions[position]
+}
+
+/// # Safety
+/// `handle` must remain a live results handle until this call returns.
+/// Read a bounded page of merged entries, retaining file order and original text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_time_group_page(
+    handle: *const c_void,
+    id: usize,
+    start: usize,
+) -> *mut c_char {
+    let read = || -> Result<Value, String> {
+        if handle.is_null() {
+            return Err("Missing results".into());
+        }
+        let results = unsafe { &*handle.cast::<Results>() };
+        let position = results
+            .ids
+            .binary_search(&id)
+            .map_err(|_| "Entry no longer available")?;
+        let head = results.group_heads[position];
+        if !results.merge_same_time || results.group_counts[head] <= 1 {
+            return Err("This row is not a merged time group".into());
+        }
+        let total = results.group_counts[head];
+        let first_timestamp = results.index.entries[results.ids[head]]
+            .timestamp
+            .ok_or("Missing group timestamp")?;
+        if start >= total {
+            return Err("Entry no longer available".into());
+        }
+        let mut text = String::new();
+        let mut end = start;
+        let mut truncated = false;
+        for (position, _) in results
+            .group_heads
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| **group == head)
+            .skip(start)
+        {
+            let entry = &results.index.entries[results.ids[position]];
+            if end > start
+                && (end - start >= 256 || text.len() as u64 + entry.length > DETAIL_LIMIT as u64)
+            {
+                break;
+            }
+            let raw = read_entry(&results.index, entry, DETAIL_LIMIT)?;
+            let level = entry.level.map(|level| LEVELS[level]).unwrap_or("TEXT");
+            let timestamp = entry.timestamp.ok_or("Missing entry timestamp")?;
+            let time = Local
+                .timestamp_millis_opt(timestamp)
+                .single()
+                .ok_or("Invalid entry timestamp")?;
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&format!(
+                "━━━━━━━━  Entry {} of {} · {} · {:+} ms from first · {} · Line {}  ━━━━━━━━\n\n",
+                end + 1,
+                total,
+                time.format("%H:%M:%S%.3f"),
+                timestamp - first_timestamp,
+                level,
+                entry.line
+            ));
+            text.push_str(raw.trim_end_matches(['\r', '\n']));
+            if entry.length > DETAIL_LIMIT as u64 {
+                text.push_str("\n\n[This entry exceeds 16 MiB; the remaining text is available in the source log.]");
+                truncated = true;
+            }
+            end += 1;
+        }
+        Ok(
+            json!({"text":text,"start":start,"end":end,"total":total,"next":(end < total).then_some(end),"truncated":truncated}),
+        )
+    };
+    match read() {
+        Ok(value) => owned_json(value),
+        Err(error) => owned_json(json!({"error":error})),
+    }
+}
+
+/// # Safety
+/// `handle` must be live and `selection` a valid NUL-terminated JSON array or null.
+/// A selected collapsed row represents every occurrence in its group.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_export_ids(
+    handle: *const c_void,
+    selection: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() {
+        return owned_json(json!([]));
+    }
+    let results = unsafe { &*handle.cast::<Results>() };
+    if selection.is_null() {
+        return owned_json(json!(results.ids));
+    }
+    let selected: Vec<usize> =
+        serde_json::from_slice(unsafe { CStr::from_ptr(selection) }.to_bytes()).unwrap_or_default();
+    let selected: HashSet<usize> = selected
+        .into_iter()
+        .filter_map(|row| results.visible.get(row).copied())
+        .collect();
+    let ids: Vec<usize> = results
+        .ids
+        .iter()
+        .enumerate()
+        .filter_map(|(position, id)| {
+            let head = results.group_heads[position];
+            (selected.contains(&position)
+                || (selected.contains(&head) && !results.open_groups.contains(&results.ids[head])))
+            .then_some(*id)
+        })
+        .collect();
+    owned_json(json!(ids))
+}
+
+/// # Safety
+/// `handle` must remain a live results handle until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_export_entry(handle: *const c_void, id: usize) -> *mut c_char {
+    if handle.is_null() {
+        return owned_json(json!({"error":"Missing results"}));
+    }
+    let results = unsafe { &*handle.cast::<Results>() };
+    if results.ids.binary_search(&id).is_err() {
+        return owned_json(json!({"error":"Entry no longer available"}));
+    }
+    let entry = &results.index.entries[id];
+    match read_entry(&results.index, entry, DETAIL_LIMIT) {
+        Ok(raw) => {
+            let headers = &results.index.w3c_headers;
+            let header = if !log_prefix(raw.lines().next().unwrap_or("")).starts_with('#') {
+                headers
+                    .partition_point(|(offset, _)| *offset < entry.offset)
+                    .checked_sub(1)
+                    .map(|at| headers[at].1.as_str())
+            } else {
+                None
+            };
+            owned_json(
+                json!({"raw":raw,"export_header":header,"truncated":entry.length > DETAIL_LIMIT as u64}),
+            )
+        }
+        Err(error) => owned_json(json!({"error":error})),
+    }
+}
+
+/// # Safety
 /// `handle` must remain a live results handle until this call returns.
 /// Reads at most 1 KiB per sampled entry, independent of the source file size.
 #[unsafe(no_mangle)]
@@ -1564,30 +2182,17 @@ pub unsafe extern "C" fn lumen_minimap_samples(handle: *const c_void, count: usi
         return owned_json(json!([]));
     }
     let results = unsafe { &*handle.cast::<Results>() };
-    let count = count.min(1024).min(results.ids.len());
+    let count = count.min(1024).min(results.visible.len());
     let mut samples = Vec::with_capacity(count);
     for slot in 0..count {
         let position = if count <= 1 {
             0
         } else {
-            (slot as u128 * (results.ids.len() - 1) as u128 / (count - 1) as u128) as usize
+            (slot as u128 * (results.visible.len() - 1) as u128 / (count - 1) as u128) as usize
         };
         if let Ok(value) = row_with_limit(results, position, false, 1024) {
             let text = value["message"].as_str().unwrap_or("");
-            let search = results
-                .search
-                .as_ref()
-                .map(|pattern| {
-                    pattern
-                        .find_iter(text)
-                        .take(128)
-                        .map(|found| {
-                            json!({"start": text[..found.start()].encode_utf16().count(),
-                        "length": text[found.start()..found.end()].encode_utf16().count()})
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+            let search = search_matches(results.search.as_ref(), text, 128);
             samples.push(
                 json!({"row": position, "text": text, "level": value["level"],
                 "preview": value["preview"], "highlights": value["highlights"], "search": search}),
@@ -1605,8 +2210,12 @@ pub unsafe extern "C" fn lumen_minimap_fraction(handle: *const c_void, row: usiz
         return 0.0;
     }
     let results = unsafe { &*handle.cast::<Results>() };
-    results.ids.get(row).map_or(1.0, |id| {
-        (results.index.entries[*id].line - 1) as f64 / results.index.line_count.max(1) as f64
+    if !results.open_groups.is_empty() {
+        return row.min(results.visible.len()) as f64 / results.visible.len().max(1) as f64;
+    }
+    results.visible.get(row).map_or(1.0, |position| {
+        (results.index.entries[results.ids[*position]].line - 1) as f64
+            / results.index.line_count.max(1) as f64
     })
 }
 
@@ -1619,21 +2228,25 @@ pub unsafe extern "C" fn lumen_minimap_row(handle: *const c_void, fraction: f64)
         return usize::MAX;
     }
     let results = unsafe { &*handle.cast::<Results>() };
-    if results.ids.is_empty() {
+    if results.visible.is_empty() {
         return usize::MAX;
     }
+    if !results.open_groups.is_empty() {
+        return ((fraction.clamp(0.0, 1.0) * results.visible.len() as f64).round() as usize)
+            .min(results.visible.len() - 1);
+    }
     let line = fraction.clamp(0.0, 1.0) * results.index.line_count.max(1) as f64;
-    let after = results
-        .ids
-        .partition_point(|id| (results.index.entries[*id].line - 1) as f64 <= line);
+    let after = results.visible.partition_point(|position| {
+        (results.index.entries[results.ids[*position]].line - 1) as f64 <= line
+    });
     let before = after.saturating_sub(1);
     // A line inside a multiline entry belongs to that entry, even when its
     // headline is farther away than the following filtered result.
-    let entry = &results.index.entries[results.ids[before]];
-    if line < (entry.line + entry.lines - 1) as f64 || after == results.ids.len() {
+    let entry = &results.index.entries[results.ids[results.visible[before]]];
+    if line < (entry.line + entry.lines - 1) as f64 || after == results.visible.len() {
         return before;
     }
-    let next = &results.index.entries[results.ids[after]];
+    let next = &results.index.entries[results.ids[results.visible[after]]];
     if line - (entry.line - 1) as f64 <= (next.line - 1) as f64 - line {
         before
     } else {

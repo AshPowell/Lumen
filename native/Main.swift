@@ -94,9 +94,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             edit.addItem(item)
         }
         let find = submenu("Find", in: bar)
-        add("Find in Log", key: "f", to: find) { [workspace] in workspace.searchFocused = true }
-        add("Next Match", key: "g", to: find) { [workspace] in workspace.jumpMatch() }
-        add("Previous Match", key: "g", modifiers: [.command, .shift], to: find) { [workspace] in workspace.jumpMatch(backwards: true) }
+        add("Find in Log or Entry", key: "f", to: find) { [workspace] in
+            if let inspector = NSApp.keyWindow?.windowController as? EntryInspectorWindowController { inspector.find() }
+            else { workspace.searchFocused = true }
+        }
+        add("Next Match", key: "g", to: find) { [workspace] in
+            if let inspector = NSApp.keyWindow?.windowController as? EntryInspectorWindowController { inspector.findNext() }
+            else if let window = NSApp.keyWindow, DetailText.findBarVisible(in: window) { _ = DetailText.performFind(.nextMatch, in: window) }
+            else { workspace.jumpMatch() }
+        }
+        add("Previous Match", key: "g", modifiers: [.command, .shift], to: find) { [workspace] in
+            if let inspector = NSApp.keyWindow?.windowController as? EntryInspectorWindowController { inspector.findNext(backwards: true) }
+            else if let window = NSApp.keyWindow, DetailText.findBarVisible(in: window) { _ = DetailText.performFind(.previousMatch, in: window) }
+            else { workspace.jumpMatch(backwards: true) }
+        }
         find.addItem(.separator())
         add("Add Highlight", key: "h", modifiers: [.command, .shift], to: find) { [workspace] in workspace.addRule() }
         add("Copy Selected Entries", key: "c", modifiers: [.command, .shift], to: find) { [workspace] in
@@ -119,6 +130,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let position = workspace.selectedPosition { workspace.openEntryWindow(position) }
         }
         add("Collapse All Entries", to: view) { [workspace] in workspace.expanded.removeAll() }
+        add("Merge Entries in Same Second", to: view) { [workspace] in workspace.setMergeSameTime(!workspace.mergeSameTime) }
+        add("Group All Duplicates", to: view) { [workspace] in workspace.setAllGroups(expanded: false) }
+        add("Expand All Duplicates", to: view) { [workspace] in workspace.setAllGroups(expanded: true) }
         add("Wrap Entry Messages", to: view) { [workspace] in workspace.wrapMessages.toggle() }
         view.addItem(.separator())
         add("Larger Text", key: "+", to: view) { [workspace] in workspace.fontSize = min(19, workspace.fontSize + 1) }
@@ -171,6 +185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case "Auto-scroll to Latest": item.state = workspace.autoScroll ? .on : .off
             case "Show Inspector": item.state = workspace.inspectorVisible ? .on : .off
             case "Show Timeline": item.state = workspace.timelineVisible ? .on : .off
+            case "Merge Entries in Same Second": item.state = workspace.mergeSameTime ? .on : .off
             case "Show Minimap": item.state = workspace.minimapVisible ? .on : .off
             case "Wrap Entry Messages": item.state = workspace.wrapMessages ? .on : .off
             case "System", "Light", "Dark": item.state = item.title == workspace.appearance.name ? .on : .off

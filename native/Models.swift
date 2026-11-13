@@ -109,6 +109,10 @@ struct LogSummary: Decodable {
     let total: Int
     let lines: UInt64
     let visible: Int
+    let filtered: Int
+    let groups: Int
+    let collapsed_groups: Int
+    let latest_position: Int?
     let matches: [Int]
     let rule_counts: [Int]
     let levels: [Int]
@@ -158,6 +162,12 @@ struct HighlightPreview: Decodable, Identifiable {
 
 struct LogRow: Decodable, Identifiable {
     let id: Int
+    let group_id: Int
+    let group_count: Int
+    let group_expanded: Bool
+    let group_ordinal: Int
+    let time_group: Bool
+    var isGroupChild: Bool { group_expanded && group_ordinal > 1 }
     let line: UInt64
     let lines: UInt64
     let timestamp: Int64?
@@ -171,12 +181,14 @@ struct LogRow: Decodable, Identifiable {
     let truncated: Bool
     let highlights: [TextHighlight]
     let matching_rules: [Int]
+    let search_matches: [MinimapMatch]
     let match_previews: [HighlightPreview]
     let channel: String?
     let context_json: String?
     let exceptions: [LogException]
 
-    var time: String { timestamp.map { Format.time.string(from: Date(milliseconds: $0)) } ?? "—" }
+    var time: String { timestamp.map { (time_group ? Format.secondTime : Format.time).string(from: Date(milliseconds: $0)) } ?? "—" }
+    var day: String { timestamp.map { Format.logDay.string(from: Date(milliseconds: $0)) } ?? "" }
     var preferredExceptionIndex: Int {
         exceptions.firstIndex { $0.hasProjectFrames }
             ?? exceptions.firstIndex { $0.frames.contains { !$0.file.isEmpty } }
@@ -214,6 +226,14 @@ struct LogException: Decodable {
 
 enum Format {
     static let time: DateFormatter = { let value = DateFormatter(); value.dateFormat = "HH:mm:ss.SSS"; return value }()
+    static let secondTime: DateFormatter = { let value = DateFormatter(); value.dateFormat = "HH:mm:ss"; return value }()
+    static let logDay: DateFormatter = {
+        let value = DateFormatter()
+        value.locale = Locale(identifier: "en_GB")
+        value.timeZone = .autoupdatingCurrent
+        value.setLocalizedDateFormatFromTemplate("EEE d MMM yyyy")
+        return value
+    }()
     static let date: DateFormatter = { let value = DateFormatter(); value.dateFormat = "d MMM yyyy, HH:mm:ss"; return value }()
     static let shortDate: DateFormatter = { let value = DateFormatter(); value.dateFormat = "d MMM, HH:mm"; return value }()
     static let timelineInterval: DateIntervalFormatter = {
@@ -268,17 +288,67 @@ final class LogIndex: @unchecked Sendable {
     deinit { lumen_free_index(handle) }
 }
 
+struct TimeGroupPage: Decodable {
+    let text: String
+    let start: Int
+    let end: Int
+    let total: Int
+    let next: Int?
+    let truncated: Bool
+}
+
+final class EntrySearch: Identifiable {
+    let id = UUID()
+    let results: LogResults
+    let colourRule: HighlightRule
+
+    init(results: LogResults, text: String) {
+        self.results = results
+        colourRule = HighlightRule(text: text, enabled: false, colour: 0)
+    }
+}
+
 final class LogResults: @unchecked Sendable {
     let handle: UnsafeMutableRawPointer
     let summary: LogSummary
+    private let indexID: UUID
+    private let filterKey: Data
+    private let searchText: String
     private var cache: [Int: LogRow] = [:]
 
-    init(index: LogIndex, config: [String: Any]) throws {
+    convenience init(index: LogIndex, config: [String: Any]) throws {
+        let filterKey = try Self.filterKey(for: config)
         let data = try JSONSerialization.data(withJSONObject: config)
         let config = String(decoding: data, as: UTF8.self)
         var error: UnsafeMutablePointer<CChar>?
         guard let handle = config.withCString({ lumen_query(index.handle, $0, &error) }) else { throw engineError(error) }
+        try self.init(handle: handle, indexID: index.id, filterKey: filterKey)
+    }
+
+    convenience init(regrouping previous: LogResults, config: [String: Any]) throws {
+        let data = try JSONSerialization.data(withJSONObject: config)
+        let config = String(decoding: data, as: UTF8.self)
+        var error: UnsafeMutablePointer<CChar>?
+        guard let handle = config.withCString({ lumen_regroup(previous.handle, $0, &error) }) else { throw engineError(error) }
+        try self.init(handle: handle, indexID: previous.indexID, filterKey: previous.filterKey)
+    }
+
+    private static func filterKey(for config: [String: Any]) throws -> Data {
+        var filters = config
+        for key in ["group_duplicates", "groups_expanded", "expanded_groups"] { filters.removeValue(forKey: key) }
+        return try JSONSerialization.data(withJSONObject: filters, options: [.sortedKeys])
+    }
+
+    func canRegroup(index: LogIndex, config: [String: Any]) -> Bool {
+        indexID == index.id && (try? Self.filterKey(for: config)) == filterKey
+    }
+
+    private init(handle: UnsafeMutableRawPointer, indexID: UUID, filterKey: Data) throws {
         self.handle = handle
+        self.indexID = indexID
+        self.filterKey = filterKey
+        let config = (try? JSONSerialization.jsonObject(with: filterKey)) as? [String: Any]
+        searchText = config?["search"] as? String ?? ""
         do {
             summary = try JSONDecoder().decode(LogSummary.self, from: consumeString(lumen_summary(handle)))
         } catch {
@@ -298,11 +368,56 @@ final class LogResults: @unchecked Sendable {
         return row
     }
 
+    func entryID(at position: Int) -> Int? {
+        let id = lumen_entry_id(handle, position)
+        return id >= 0 && id < summary.total ? id : nil
+    }
+
+    func timeGroupPage(id: Int, start: Int) throws -> TimeGroupPage {
+        let data = consumeString(lumen_time_group_page(handle, id, start))
+        if let object = try JSONSerialization.jsonObject(with: data) as? [String: Any], let message = object["error"] as? String {
+            throw EngineError(message: message)
+        }
+        return try JSONDecoder().decode(TimeGroupPage.self, from: data)
+    }
+
+    func openingSearch() -> EntrySearch? {
+        searchText.isEmpty ? nil : EntrySearch(results: self, text: searchText)
+    }
+
+    func searchMatches(in text: String) -> [MinimapMatch] {
+        let data = text.withCString { consumeString(lumen_search_text(handle, $0)) }
+        return (try? JSONDecoder().decode([MinimapMatch].self, from: data)) ?? []
+    }
+
+    func position(forEntryID id: Int) -> Int? {
+        let position = lumen_entry_position(handle, id)
+        return position >= 0 && position < summary.visible ? position : nil
+    }
+
+    func visiblePosition(forEntryID id: Int) -> Int? {
+        guard let position = position(forEntryID: id), entryID(at: position) == id else { return nil }
+        return position
+    }
+
+    func exportIDs(in positions: IndexSet? = nil) throws -> [Int] {
+        let data: Data
+        if let positions {
+            let selection = String(decoding: try JSONSerialization.data(withJSONObject: Array(positions)), as: UTF8.self)
+            data = selection.withCString { consumeString(lumen_export_ids(handle, $0)) }
+        } else { data = consumeString(lumen_export_ids(handle, nil)) }
+        return try JSONDecoder().decode([Int].self, from: data)
+    }
+
     func forEachRawEntry(in positions: IndexSet? = nil, includingFormatHeaders: Bool = false, _ body: (String) throws -> Void) throws {
-        let rows = positions.map { AnySequence($0) } ?? AnySequence(0..<summary.visible)
+        struct ExportEntry: Decodable {
+            let raw: String
+            let export_header: String?
+            let truncated: Bool
+        }
         var previousHeader: String?
-        for position in rows {
-            guard let row = row(position, detail: true) else {
+        for id in try exportIDs(in: positions) {
+            guard let row = try? JSONDecoder().decode(ExportEntry.self, from: consumeString(lumen_export_entry(handle, id))) else {
                 throw EngineError(message: "A selected entry could not be read. The operation was cancelled.")
             }
             guard !row.truncated else {
@@ -461,10 +576,15 @@ final class Workspace: ObservableObject {
         didSet { UserDefaults.standard.set(minimapVisible, forKey: "minimapVisible") }
     }
     @Published var highlightRevealID = UUID()
+    @Published var entryFindRequest: UUID?
     @Published var selectedPosition: Int?
     @Published private(set) var selectedPositions = IndexSet()
     @Published var selectedRow: LogRow?
     @Published var expanded: Set<Int> = []
+    @Published private(set) var groupsExpanded = UserDefaults.standard.bool(forKey: "groupsExpanded")
+    @Published private(set) var mergeSameTime = UserDefaults.standard.bool(forKey: "mergeSameTime")
+    private(set) var groupingRevision = UUID()
+    private var toggledGroups: Set<Int> = []
     @Published var busy = false
     @Published var error: String?
     @Published var revision = UUID()
@@ -527,7 +647,9 @@ final class Workspace: ObservableObject {
     var config: [String: Any] {
         var value: [String: Any] = ["rules": rules.map(\.config), "search": search,
             "search_regex": searchRegex, "case_sensitive": searchCaseSensitive,
-            "only_matches": onlyMatches, "match_all": matchAll, "levels": Array(selectedLevels)]
+            "only_matches": onlyMatches, "match_all": matchAll, "levels": Array(selectedLevels),
+            "group_duplicates": true, "merge_same_time": mergeSameTime,
+            "groups_expanded": mergeSameTime ? false : groupsExpanded, "expanded_groups": mergeSameTime ? [] : Array(toggledGroups)]
         if dateEnabled { value["from"] = from.milliseconds; value["to"] = to.milliseconds }
         if bookmarksOnly { value["bookmarks"] = Array(active?.bookmarks ?? []) }
         return value
@@ -578,6 +700,7 @@ final class Workspace: ObservableObject {
 
     func activate(_ id: UUID) {
         activeID = id
+        toggledGroups.removeAll()
         clearSelection(); expanded.removeAll()
         if let minimum = summary?.from { from = Date(milliseconds: minimum) }
         if let maximum = summary?.to { to = Date(milliseconds: maximum) }
@@ -598,26 +721,68 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func scheduleQuery() {
+    func setAllGroups(expanded: Bool) {
+        guard !mergeSameTime else { return }
+        autoScroll = false
+        groupsExpanded = expanded
+        UserDefaults.standard.set(expanded, forKey: "groupsExpanded")
+        toggledGroups.removeAll()
+        scheduleQuery(preservingEntries: true)
+    }
+
+    func setMergeSameTime(_ enabled: Bool) {
+        guard enabled != mergeSameTime else { return }
+        autoScroll = false
+        mergeSameTime = enabled
+        UserDefaults.standard.set(enabled, forKey: "mergeSameTime")
+        toggledGroups.removeAll()
+        scheduleQuery(preservingEntries: true)
+    }
+
+    func toggleGroup(_ id: Int) {
+        autoScroll = false
+        if toggledGroups.contains(id) { toggledGroups.remove(id) }
+        else { toggledGroups.insert(id) }
+        scheduleQuery(preservingEntries: true)
+    }
+
+    func scheduleQuery(preservingEntries: Bool = false) {
         generation += 1
         let requestedGeneration = generation
         pendingQuery?.cancel()
         guard let document = active else { busy = false; return }
         busy = true
         let config = self.config
+        let selectedIDs = preservingEntries ? selectedPositions.compactMap { results?.entryID(at: $0) } : []
+        let primaryID = preservingEntries ? selectedPosition.flatMap { results?.entryID(at: $0) } : nil
+        let previewIDs = preservingEntries ? expanded.compactMap { results?.entryID(at: $0) } : []
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             DispatchQueue.main.async { if self.generation == requestedGeneration { self.busy = true } }
             do {
-                let results = try LogResults(index: document.index, config: config)
-                let timeline = try TimelineSnapshot.make(index: document.index, config: config, results: results, previous: document.timeline)
+                let results: LogResults
+                let timeline: TimelineSnapshot?
+                if preservingEntries && document.results.canRegroup(index: document.index, config: config) {
+                    results = try LogResults(regrouping: document.results, config: config)
+                    timeline = document.timeline
+                } else {
+                    results = try LogResults(index: document.index, config: config)
+                    timeline = try TimelineSnapshot.make(index: document.index, config: config, results: results, previous: document.timeline)
+                }
                 DispatchQueue.main.async {
                     guard self.generation == requestedGeneration, self.activeID == document.id,
                           let at = self.documents.firstIndex(where: { $0.id == document.id }) else { return }
                     self.documents[at].timeline = timeline
                     self.documents[at].results = results
-                    self.clearSelection()
-                    self.expanded.removeAll()
+                    if preservingEntries {
+                        self.select(IndexSet(selectedIDs.compactMap { results.position(forEntryID: $0) }),
+                                    primary: primaryID.flatMap { results.position(forEntryID: $0) })
+                        self.expanded = Set(previewIDs.compactMap { results.visiblePosition(forEntryID: $0) })
+                        self.groupingRevision = UUID()
+                    } else {
+                        self.clearSelection()
+                        self.expanded.removeAll()
+                    }
                     self.revision = UUID(); self.busy = false; self.error = nil
                     if self.follow && self.autoScroll { self.scrollToLatest() }
                     self.pollFile()
@@ -630,7 +795,7 @@ final class Workspace: ObservableObject {
             }
         }
         pendingQuery = work
-        worker.asyncAfter(deadline: .now() + 0.22, execute: work)
+        worker.asyncAfter(deadline: .now() + (preservingEntries ? 0 : 0.22), execute: work)
     }
 
     func updateRules() {
@@ -709,9 +874,11 @@ final class Workspace: ObservableObject {
         let key = EntryInspection.Key(documentID: document.id, contentID: document.contentID, entryID: row.id)
         if let existing = entryWindows[key] {
             existing.inspection.row = row
+            existing.inspection.results = document.results
+            existing.inspection.openingSearch = document.results.openingSearch()
             return existing
         }
-        let inspection = EntryInspection(key: key, url: document.url, row: row)
+        let inspection = EntryInspection(key: key, url: document.url, row: row, results: document.results)
         let controller = EntryInspectorWindowController(workspace: self, inspection: inspection)
         controller.onClose = { [weak self] in self?.entryWindows.removeValue(forKey: key) }
         entryWindows[key] = controller
@@ -767,8 +934,9 @@ final class Workspace: ObservableObject {
                 let firstResults = try LogResults(index: index, config: config)
                 let results: LogResults
                 var appliedConfig = config
-                if firstResults.summary.reset_bookmarks, config["bookmarks"] != nil {
-                    appliedConfig["bookmarks"] = [Int]()
+                if firstResults.summary.reset_bookmarks {
+                    if config["bookmarks"] != nil { appliedConfig["bookmarks"] = [Int]() }
+                    appliedConfig["expanded_groups"] = [Int]()
                     results = try LogResults(index: index, config: appliedConfig)
                 } else { results = firstResults }
                 let timeline = try TimelineSnapshot.make(index: index, config: appliedConfig, results: results, previous: document.timeline)
@@ -788,19 +956,25 @@ final class Workspace: ObservableObject {
                     if results.summary.reset_bookmarks {
                         self.documents[at].bookmarks.removeAll()
                         self.documents[at].contentID = UUID()
+                        self.toggledGroups.removeAll()
                     }
                     if self.generation == requestedGeneration, self.activeID == document.id {
+                        let previousResults = self.results
+                        let selectedIDs = self.selectedPositions.compactMap { previousResults?.entryID(at: $0) }
+                        let primaryID = self.selectedPosition.flatMap { previousResults?.entryID(at: $0) }
+                        let previewIDs = self.expanded.compactMap { previousResults?.entryID(at: $0) }
                         self.documents[at].timeline = timeline
                         self.documents[at].results = results
                         if !automatically || results.summary.reset_bookmarks {
                             self.expanded.removeAll()
-                        } else { self.expanded = self.expanded.filter { $0 < results.summary.visible } }
+                        } else { self.expanded = Set(previewIDs.compactMap { results.visiblePosition(forEntryID: $0) }) }
                         self.revision = UUID(); self.busy = false; self.error = nil
                         if self.follow && self.autoScroll { self.scrollToLatest() }
-                        // Append-only refreshes retain entry IDs and visible positions.
+                        // Append-only refreshes retain entry IDs; grouping can move rows.
                         // A rebuild clears the entire selection so it cannot target new content.
                         if !results.summary.reset_bookmarks {
-                            self.select(self.selectedPositions, primary: self.selectedPosition)
+                            self.select(IndexSet(selectedIDs.compactMap { results.position(forEntryID: $0) }),
+                                        primary: primaryID.flatMap { results.position(forEntryID: $0) })
                         } else { self.clearSelection() }
                         self.pollFile()
                     } else if self.activeID == document.id { self.scheduleQuery() }
@@ -837,8 +1011,8 @@ final class Workspace: ObservableObject {
     }
 
     func scrollToLatest() {
-        guard let count = summary?.visible, count > 0 else { return }
-        scrollTarget = count - 1
+        guard let latest = summary?.latest_position else { return }
+        scrollTarget = latest
     }
 
     private func configureLiveUpdates() {
@@ -884,12 +1058,16 @@ final class Workspace: ObservableObject {
 
     func copySelected() {
         guard let results, !selectedPositions.isEmpty else { return }
-        let positions = selectedPositions
+        copyEntries(results: results, positions: selectedPositions)
+    }
+
+    func copyEntries(results: LogResults, positions: IndexSet) {
         busy = true
         worker.async { [weak self] in
             do {
                 var text = ""
                 var first = true
+                let count = try results.exportIDs(in: positions).count
                 try results.forEachRawEntry(in: positions) { raw in
                     if first { first = false } else { text += "\n" }
                     text += raw
@@ -898,7 +1076,7 @@ final class Workspace: ObservableObject {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(text, forType: .string)
                     self?.busy = false
-                    self?.showToast(positions.count == 1 ? "Entry copied" : "\(Format.count(positions.count)) entries copied")
+                    self?.showToast(count == 1 ? "Entry copied" : "\(Format.count(count)) entries copied")
                 }
             } catch {
                 DispatchQueue.main.async { self?.busy = false; self?.error = error.localizedDescription }
