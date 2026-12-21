@@ -1,4 +1,5 @@
 .DS_Store
 build/
+/release-tools/
 engine/target/
 .swift-module-cache/
